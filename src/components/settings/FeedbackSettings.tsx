@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ExternalLink } from "../icons.ts";
-import { platformVersionLabel } from "../../services/platform";
+import { platform, platformVersionLabel } from "../../services/platform";
 import { copyToClipboard } from "../../utils/clipboard";
 import Button from "../ui/Button";
 import Segmented from "../ui/Segmented";
@@ -12,6 +12,8 @@ import { SettingsGroup, SettingsNotice } from "./SettingsRow";
 
 const KINDS = ["problem", "idea", "other"] as const;
 type Kind = (typeof KINDS)[number];
+/** `openUrl` answers before the browser shows, so a second tap waits this long. */
+const REOPEN_AFTER_MS = 1_500;
 
 /** Kept while the app runs, so closing settings to look something up loses nothing. */
 const draft: { kind: Kind; message: string; device: string | null } = { kind: "problem", message: "", device: null };
@@ -27,7 +29,7 @@ export default function FeedbackSettings() {
   const [kind, setKind] = useState(draft.kind);
   const [message, setMessage] = useState(draft.message);
   const [device, setDevice] = useState(draft.device ?? "");
-  const [result, setResult] = useState<"copied" | "failed" | null>(null);
+  const [result, setResult] = useState<"copied" | "copyFailed" | "failed" | null>(null);
 
   useEffect(() => {
     if (draft.device !== null) return;
@@ -43,16 +45,28 @@ export default function FeedbackSettings() {
     return () => { live = false; };
   }, []);
 
+  const opening = useRef(false);
   const submit = async () => {
+    if (opening.current) return;
+    opening.current = true;
+    try {
+      await openIssue();
+    } finally {
+      window.setTimeout(() => { opening.current = false; }, REOPEN_AFTER_MS);
+    }
+  };
+
+  const openIssue = async () => {
     setResult(null);
     const issue = feedbackIssue({
       kindLabel: t(`settings.feedback.kinds.${kind}`),
       message,
       device,
       pasteHere: t("settings.feedback.pasteHere"),
+      shortLinks: platform.needsShortLinks,
     });
     // Without the copy the page would open empty, so stop here if it failed.
-    if (issue.copy !== null && !(await copyToClipboard(issue.copy))) return setResult("failed");
+    if (issue.copy !== null && !(await copyToClipboard(issue.copy))) return setResult("copyFailed");
     try {
       await openUrl(issue.url);
       if (issue.copy !== null) setResult("copied");
@@ -96,7 +110,7 @@ export default function FeedbackSettings() {
         <p>{t("settings.feedback.account")}</p>
       </div>
       {result && (
-        <SettingsNotice tone={result === "failed" ? "danger" : "ok"}>{t(`settings.feedback.${result}`)}</SettingsNotice>
+        <SettingsNotice tone={result === "copied" ? "ok" : "danger"}>{t(`settings.feedback.${result}`)}</SettingsNotice>
       )}
       <div className="flex flex-wrap items-center justify-end gap-2 max-md:flex-col-reverse max-md:items-stretch">
         <Button variant="ghost" className="justify-center" onClick={() => { void openUrl(ISSUES_URL).catch(() => setResult("failed")); }}>

@@ -12,6 +12,8 @@ const TITLE_CHARS = 60;
  * two thirds longer, so the link itself stays well below that.
  */
 const MAX_URL_CHARS = 4_800;
+/** Where the system itself refuses long links (`platform.needsShortLinks`). */
+const SHORT_URL_CHARS = 2_000;
 
 export interface FeedbackIssue {
   /** The new-issue page, filled in. */
@@ -25,6 +27,7 @@ export function feedbackIssue(input: {
   message: string;
   device: string;
   pasteHere: string;
+  shortLinks: boolean;
 }): FeedbackIssue {
   const message = input.message.trim();
   const chars = [...message.split("\n", 1)[0].trim()];
@@ -33,5 +36,5 @@ export function feedbackIssue(input: {
   const body = [message, input.device.trim()].filter(Boolean).join("\n\n---\n\n");
   const link = (text: string) => `${ISSUES_URL}/new?${new URLSearchParams({ title, body: text })}`;
   const url = link(body);
-  return url.length <= MAX_URL_CHARS ? { url, copy: null } : { url: link(input.pasteHere), copy: body };
+  return url.length <= (input.shortLinks ? SHORT_URL_CHARS : MAX_URL_CHARS) ? { url, copy: null } : { url: link(input.pasteHere), copy: body };
 }

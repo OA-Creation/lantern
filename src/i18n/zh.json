@@ -1143,6 +1143,7 @@
   "settings.feedback.account": "提交要用 GitHub 账号。还没有的话，会先看到登录页，可以在那里免费注册。",
   "settings.feedback.browse": "看看别人提过的",
   "settings.feedback.copied": "内容较长，已经复制好。到 GitHub 上粘贴进去就行。",
+  "settings.feedback.copyFailed": "内容较长，要先复制，但没复制成。请自己选中复制一份，或者写短一点再试。",
   "settings.feedback.device": "版本和系统",
   "settings.feedback.deviceHint": "帮忙找原因用的，可以改，也可以删掉",
   "settings.feedback.failed": "没能打开 GitHub。写的内容还在，再点一次试试。",

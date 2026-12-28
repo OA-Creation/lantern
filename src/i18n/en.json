@@ -1143,6 +1143,7 @@
   "settings.feedback.account": "Posting needs a GitHub account. Without one you will see the sign-in page first, where you can create one for free.",
   "settings.feedback.browse": "See what others have posted",
   "settings.feedback.copied": "Your message is long, so it has been copied. Paste it in on GitHub.",
+  "settings.feedback.copyFailed": "Your message is long and has to be copied first, but copying failed. Copy it yourself, or shorten it and try again.",
   "settings.feedback.device": "Version and system",
   "settings.feedback.deviceHint": "Helps find the cause. Change it or delete it as you like",
   "settings.feedback.failed": "GitHub could not be opened. Your message is still here; try again.",
