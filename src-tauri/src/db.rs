@@ -262,6 +262,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (107, include_str!("../migrations/107_passage_names.sql")),
     (108, include_str!("../migrations/108_passage_name_sort.sql")),
     (109, include_str!("../migrations/109_ai_notes_files.sql")),
+    (110, include_str!("../migrations/110_weave_hint_places.sql")),
 ];
 
 fn register_sqlite_vec() {
@@ -2318,6 +2319,29 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(strings(&older, "SELECT book_id || changed FROM ai_notes_own ORDER BY 1"), ["b11", "b21"]);
+    }
+
+    /// Migration 110 forgets the hint places of single characters, and nothing else.
+    #[test]
+    fn test_migration_110_forgets_one_character_hint_places() {
+        let conn = Connection::open_in_memory().unwrap();
+        Db::run_migrations_up_to(&conn, 109).unwrap();
+        conn.execute_batch(
+            "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES ('b','T','A','books/b.epub','reading',42,1,1);
+             INSERT INTO weave_anchor (book_id, lemma, quote, section_index, ordinal, created_at)
+                 VALUES ('b','anger','气',3,0,1), ('b','hesitate','犹豫',1,2,1);",
+        )
+        .unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        let left: (i64, String, i64) = conn
+            .query_row("SELECT COUNT(*), MAX(quote), MAX(ordinal) FROM weave_anchor", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(left, (1, "犹豫".to_string(), 2));
+        let books: i64 = conn.query_row("SELECT COUNT(*) FROM books", [], |row| row.get(0)).unwrap();
+        assert_eq!(books, 1);
     }
 
     /// Migration 106: which keyless services are taken to have had a key, and

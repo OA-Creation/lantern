@@ -171,27 +171,46 @@ const SURNAME_PREFIXES = new Set(
   "林张王李刘陈杨赵黄周吴徐孙胡朱何郭罗梁宋郑谢韩唐冯董萧曹袁邓许傅沈曾彭吕苏卢蒋蔡贾魏薛叶阎潘杜戴钟汪姜范姚谭廖邹熊陆郝孔崔康邱秦顾侯邵孟段钱汤尹黎乔贺赖龚柳裴严戚舒屈程阮蓝闵席季颜梅盛霍虞柯莫裘缪杭洪钮嵇邢荣荀甄芮羿储靳邴糜巫焦巴郗仲伊仇栾甘厉戎符詹束韶郜蓟蒲邰索咸卓蔺屠蒙莘翟逄姬扶堵郦雍桑桂扈冀郏晏柴瞿慕茹宦艾庾耿弘匡寇阙欧聂晁敖融阚饶鞠丰巢蒯查荆竺逯桓",
 );
 
+const ONE_HAN = /^\p{Script=Han}$/u;
+// Closed-class characters that stand beside a word without being part of it:
+// particles, pronouns, adverbs, auxiliaries, prepositions, conjunctions,
+// directions. Any other lone character beside a one-character word means the
+// segmenter's dictionary lacks the compound the two of them make: it cuts
+// 活气 into 活|气, where 气 is no word ("活 anger").
+const FUNCTION_CHARS = new Set(
+  "的地得了着过吗呢吧啊呀嘛么之所们我你您他她它咱谁这那哪此其某每各另"
+  + "不没未别勿莫也都还又就才便却只再已曾正将刚很太最更极挺真好多常总竟倒仍"
+  + "是有在能会可要想须应该敢肯把被给让叫使令对向往从自由到于以为因用比跟和与同及或而且并若如像连除当按"
+  + "来去上下里外内中前后旁边间时说道"
+  + "過嗎麼們這沒別還卻將剛極總從為與並當裡裏內後邊間時說會應該給讓對連",
+);
+
 interface ZhWordSegmentation {
   boundaries: Set<number>;
-  /** Segment text ending at each character offset, for 1-char surname detection. */
+  /** Segment text ending at each character offset. */
   prevSegmentAt: Map<number, string>;
+  /** Segment text starting at each character offset. */
+  nextSegmentAt: Map<number, string>;
 }
 
 /**
  * Word boundaries of `text` from `Intl.Segmenter("zh", { granularity: "word" })`.
  * A candidate span `[start, end)` that cuts inside a segmented word/name
- * (e.g. matching "犹豫" inside "犹豫不决" or "安静" inside "林安静") is rejected.
+ * (e.g. matching "犹豫" inside "犹豫不决" or "安静" inside "林安静") is rejected,
+ * and so is one character of a compound the segmenter does not know ("气" in "活气").
  */
 export function zhWordBoundaries(text: string): ZhWordSegmentation | null {
   const segmenter = zhWordSegmenter();
   if (!segmenter) return null;
   const boundaries = new Set<number>([0, text.length]);
   const prevSegmentAt = new Map<number, string>();
+  const nextSegmentAt = new Map<number, string>();
   for (const part of segmenter.segment(text)) {
     boundaries.add(part.index);
+    nextSegmentAt.set(part.index, part.segment);
     prevSegmentAt.set(part.index + part.segment.length, part.segment);
   }
-  return { boundaries, prevSegmentAt };
+  return { boundaries, prevSegmentAt, nextSegmentAt };
 }
 
 function breaksZhWordOrName(segmentation: ZhWordSegmentation | null, start: number, end: number, quote: string): boolean {
@@ -200,6 +219,12 @@ function breaksZhWordOrName(segmentation: ZhWordSegmentation | null, start: numb
   if (PURE_HAN_1_2.test(quote)) {
     const prev = segmentation.prevSegmentAt.get(start);
     if (prev && prev.length === 1 && SURNAME_PREFIXES.has(prev)) return true;
+  }
+  if (ONE_HAN.test(quote)) {
+    const loneNeighbour = (segment: string | undefined) => (
+      segment !== undefined && ONE_HAN.test(segment) && !FUNCTION_CHARS.has(segment)
+    );
+    if (loneNeighbour(segmentation.prevSegmentAt.get(start)) || loneNeighbour(segmentation.nextSegmentAt.get(end))) return true;
   }
   return false;
 }
