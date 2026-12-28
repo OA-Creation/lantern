@@ -34,12 +34,13 @@ const bundle = await build({
   loader: { ".css": "empty" },
   logLevel: "silent",
 });
-const { markAnswersTap } = await import(
+const { markAnswersTap, vocabMarker } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`
 ) as typeof import("../src/pages/reader/useFoliateAnnotations");
 
 const HIGHLIGHT = "epubcfi(/6/4!/4/2,/1:0,/1:9)";
 const SAVED = "epubcfi(/6/4!/4/4,/1:0,/1:9)";
+const WATCHED = "epubcfi(/6/4!/4/8,/1:0,/1:9)";
 const NOTE = "epubcfi(/6/4!/4/6,/1:0,/1:9)";
 const word = { left: 10, top: 10, right: 60, bottom: 30, width: 50, height: 20 };
 const range = { getClientRects: () => [word], toString: () => "whitewash", startContainer: null };
@@ -56,7 +57,12 @@ async function tapOver(...marks: string[]): Promise<string[]> {
   }));
   for (const key of marks) overlayer!.add(key, range, makeElement);
   view.markAnswersTap = (value: string) => markAnswersTap(
-    value, new Map([[SAVED, {}]]), [{ cfi_range: HIGHLIGHT }],
+    value,
+    new Map([
+      [SAVED, vocabMarker({ cfi: SAVED, list_status: "confirmed" }, "red")],
+      [WATCHED, vocabMarker({ cfi: WATCHED, list_status: "watchlist" }, "red")],
+    ]),
+    [{ cfi_range: HIGHLIGHT }],
   );
   const opened: string[] = [];
   view.addEventListener("show-annotation", (event: CustomEvent) => opened.push(event.detail.value));
@@ -71,6 +77,11 @@ test("a note, or any mark that opens nothing, leaves the tap to the word", async
 test("highlights and saved words still answer a tap, also under a note", async () => {
   assert.deepEqual(await tapOver(HIGHLIGHT), [HIGHLIGHT]);
   assert.deepEqual(await tapOver(SAVED, NOTE), [SAVED]);
+});
+
+test("a word on the watchlist, which the list does not show, leaves the tap to the word", async () => {
+  assert.deepEqual(await tapOver(WATCHED), []);
+  assert.deepEqual(await tapOver(HIGHLIGHT, WATCHED), [HIGHLIGHT]);
 });
 
 test("a highlight still answers while a jump's flash is drawn in its place", async () => {
