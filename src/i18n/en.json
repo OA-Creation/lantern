@@ -1319,6 +1319,7 @@
   "shelfAuto.range.stopped": "{{chapters}}: stopped",
   "shelfAuto.range.waiting": "{{chapters}}: waiting",
   "shelfAuto.running": "Getting ready {{done}}/{{total}}",
+  "shelfAuto.unreadable": "The text of this book could not be read.",
   "shelfAuto.words": "Glosses {{done}}/{{total}} ch.",
   "shelfAuto.wordsShort": "Gloss {{done}}/{{total}}",
   "shelfAuto.sentences": "Translations {{done}}/{{total}} ch.",

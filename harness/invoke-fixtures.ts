@@ -1827,7 +1827,7 @@ export const FIXTURES: Record<string, Fixture> = {
   // stopped on its quota; `?shelfauto=done`: the unread book ready;
   // `?shelfauto=retry`: broken off and waiting for its next try, and ready
   // with a few parts skipped; `?shelfauto=chapters-<running|paused|done|
-  // retrying|failed>`: only some chapters, with the whole book at rest beside it.
+  // retrying|failed|unread>`: only some chapters, with the whole book at rest beside it.
   list_shelf_auto_status: (a: Args) => {
     const mode = new URLSearchParams(window.location.search).get("shelfauto");
     if (!mode) return [];
@@ -1843,20 +1843,20 @@ export const FIXTURES: Record<string, Fixture> = {
       ? [
         {
           bookId: "book-epub-reading",
-          state: some === "paused" ? "queued" : some,
+          state: some === "paused" ? "queued" : some === "unread" ? "failed" : some,
           paused: some === "paused",
           items: [],
           chapters: {
             pages: false,
-            count: 364,
+            count: some === "unread" ? 0 : 364,
             ready: ready - 129,
-            readyRanges: [[130, ready]],
-            askedRanges: [[130, 149]],
+            readyRanges: some === "unread" ? [] : [[130, ready]],
+            askedRanges: some === "unread" ? [] : [[130, 149]],
             total: 20,
             done: ready - 129,
             current: some === "running" ? 138 : undefined,
             next: 150,
-            error: some === "retrying" || some === "failed" ? "AI error: AI_ROUTE_FAILED" : undefined,
+            error: some === "unread" ? "AI_INDEX_NOT_READY" : some === "retrying" || some === "failed" ? "AI error: AI_ROUTE_FAILED" : undefined,
           },
         },
         {

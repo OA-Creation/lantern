@@ -31,7 +31,8 @@ export default function ShelfChapterDetails({
   chapters: ShelfChapters;
   reason: string | null;
   actions: ShelfAutoActions;
-  onSettings: () => void;
+  /** Left out when no setting would help. */
+  onSettings?: () => void;
 }) {
   const { t } = useTranslation();
   const { bookId } = view;
@@ -83,7 +84,7 @@ export default function ShelfChapterDetails({
         </p>
       )}
       <div className="mt-3 flex justify-end gap-2">
-        {view.state === "failed" && !view.paused && (
+        {view.state === "failed" && !view.paused && onSettings && (
           <Button variant="ghost" size="sm" onClick={onSettings}>{t("ai.failure.action.settings")}</Button>
         )}
         {view.state === "retrying" && !view.paused && (

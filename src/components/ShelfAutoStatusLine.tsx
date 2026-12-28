@@ -197,18 +197,23 @@ function ShelfAutoDetails({
   };
   const stoppedOn = view.items.find((item) => item.state === view.state && item.error);
   const skipped = view.items.some((item) => item.state === "skipped");
+  const error = stoppedOn?.error ?? chapters?.error;
+  // Not the model's doing: the file gave no text (`chapters::cannot_be_read`).
+  const unreadable = error === "AI_INDEX_NOT_READY";
   const reason = view.hold
     ? aiFailureSentence({ kind: view.hold.kind as never, code: null, services: [view.hold] }, t)
-    : stoppedOn?.error ?? chapters?.error
-      ? aiFailureSentence(aiFailureOf(stoppedOn?.error ?? chapters?.error), t)
-      : null;
+    : unreadable
+      ? t("shelfAuto.unreadable")
+      : error
+        ? aiFailureSentence(aiFailureOf(error), t)
+        : null;
   const toSettings = () => {
     onClose();
     openSettings(view.hold ? { section: "services", view: "models" } : "autoAnalysis");
   };
 
   const body = chapters ? (
-    <ShelfChapterDetails view={view} chapters={chapters} reason={reason} actions={actions} onSettings={toSettings} />
+    <ShelfChapterDetails view={view} chapters={chapters} reason={reason} actions={actions} onSettings={unreadable && !view.hold ? undefined : toSettings} />
   ) : (
     <div className="flex flex-col">
       <p className="text-caption text-text-secondary">

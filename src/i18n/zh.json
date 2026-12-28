@@ -1319,6 +1319,7 @@
   "shelfAuto.range.stopped": "{{chapters}}停下了",
   "shelfAuto.range.waiting": "等着整理{{chapters}}",
   "shelfAuto.running": "整理中 {{done}}/{{total}}",
+  "shelfAuto.unreadable": "这本书的文字没能读出来。",
   "shelfAuto.words": "难词预注 {{done}}/{{total}} 章",
   "shelfAuto.wordsShort": "预注 {{done}}/{{total}}",
   "shelfAuto.sentences": "难句译文 {{done}}/{{total}} 章",
