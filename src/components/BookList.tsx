@@ -15,6 +15,8 @@ import LoadMoreSentinel from "./ui/LoadMoreSentinel";
 import { useShelfCoverage } from "../hooks/useShelfCoverage";
 import { showsShelfAutoLine, useShelfAutoStatus } from "../hooks/useShelfAutoStatus";
 import ShelfAutoStatusLine from "./ShelfAutoStatusLine";
+import { usePrepareBook } from "../hooks/usePrepareBook";
+import Toast from "./ui/Toast";
 import { useLongPress } from "../hooks/useLongPress";
 import { toPlainText } from "../utils/plain-text";
 import { SortableBookItem } from "./BookSort";
@@ -70,6 +72,7 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
   const navigate = useNavigate();
   const coverageOf = useShelfCoverage();
   const autoStatus = useShelfAutoStatus();
+  const { prepare, notice } = usePrepareBook(autoStatus.actions);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -242,6 +245,7 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
               view={autoLine}
               title={book.title}
               actions={autoStatus.actions}
+              onPrepare={(chapters) => prepare(book, chapters)}
               className="absolute right-4 top-4 max-w-36 justify-end"
             />
           )}
@@ -272,6 +276,15 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
             const id = contextMenu.book.id;
             setContextMenu(null);
             navigate(`/book/${id}`);
+          }}
+          prepare={isPendingPreparation(contextMenu.book) ? undefined : {
+            view: autoStatus.statusOf(contextMenu.book.id),
+            actions: autoStatus.actions,
+            onPrepare: (chapters) => {
+              const book = contextMenu.book;
+              setContextMenu(null);
+              prepare(book, chapters);
+            },
           }}
           onMarkFinished={async () => {
             await markFinished(contextMenu.book.id);
@@ -333,6 +346,12 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
           bookTitle={books.find((book) => book.id === indexBookId)?.title}
           onClose={() => setIndexBookId(null)}
         />
+      )}</Presence>
+
+      <Presence>{notice && (
+        <Toast icon={<AlertCircle size={14} className="shrink-0 text-text-muted" />}>
+          {notice}
+        </Toast>
       )}</Presence>
 
       {hasMore && <LoadMoreSentinel loadMore={loadMore} loadingMore={loadingMore} />}

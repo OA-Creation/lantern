@@ -4,6 +4,10 @@ import Button from "./ui/Button";
 import { prepareWholeBookLabel, type ShelfAutoActions, type ShelfAutoView, type ShelfChapters } from "../hooks/useShelfAutoStatus";
 import { chapterRunsLabel, chapterUnit, nextRun, readyOfOrder } from "../utils/shelfChapters";
 
+/** Get chapters ready, or the whole book (`null`). */
+export type OnPrepare = (chapters: [number, number] | null) => void;
+type PanelActions = Pick<ShelfAutoActions, "retry" | "pause" | "goOn">;
+
 const share = (part: number, whole: number) => `${whole > 0 ? (part / whole) * 100 : 0}%`;
 
 /** How much of the book is ready, as a grey ring: green is for the whole book. */
@@ -25,19 +29,21 @@ export default function ShelfChapterDetails({
   chapters,
   reason,
   actions,
+  onPrepare,
   onSettings,
 }: {
   view: ShelfAutoView;
   chapters: ShelfChapters;
   reason: string | null;
-  actions: ShelfAutoActions;
+  actions: PanelActions;
+  onPrepare: OnPrepare;
   /** Left out when no setting would help. */
   onSettings?: () => void;
 }) {
   const { t } = useTranslation();
   const { bookId } = view;
   const unit = chapterUnit(chapters, t);
-  if (view.state === "done") return <Ready view={view} chapters={chapters} actions={actions} />;
+  if (view.state === "done") return <Ready view={view} chapters={chapters} actions={actions} onPrepare={onPrepare} />;
 
   // Without an index there is nothing to count: only how the order stands.
   const counted = chapters.count > 0;
@@ -103,7 +109,12 @@ export default function ShelfChapterDetails({
 }
 
 /** The order is at its end: which part of the book is ready. */
-function Ready({ view, chapters, actions }: { view: ShelfAutoView; chapters: ShelfChapters; actions: ShelfAutoActions }) {
+function Ready({ view, chapters, actions, onPrepare }: {
+  view: ShelfAutoView;
+  chapters: ShelfChapters;
+  actions: PanelActions;
+  onPrepare: OnPrepare;
+}) {
   const { t, i18n } = useTranslation();
   const { count, ready, readyRanges } = chapters;
   const unit = chapterUnit(chapters, t);
@@ -145,11 +156,11 @@ function Ready({ view, chapters, actions }: { view: ShelfAutoView; chapters: She
         </div>
       )}
       <div className="mt-3 flex flex-wrap justify-end gap-2">
-        <Button variant="ghost" size="sm" onClick={() => actions.prepareWholeBook(view.bookId)}>
+        <Button variant="ghost" size="sm" onClick={() => onPrepare(null)}>
           {prepareWholeBookLabel(t, i18n.language)}
         </Button>
         {next && (
-          <Button variant="secondary" size="sm" onClick={() => actions.prepareChapters(view.bookId, next[0], next[1])}>
+          <Button variant="secondary" size="sm" onClick={() => onPrepare(next)}>
             {t("shelfAuto.range.next", { amount: next[1] - next[0] + 1, unit })}
           </Button>
         )}

@@ -18,11 +18,9 @@ import { useShelfCoverage } from "../hooks/useShelfCoverage";
 import {
   showsShelfAutoLine,
   useShelfAutoStatus,
-  wholeBookMissingFileNotice,
-  wholeBookNoModelNotice,
-  wholeBookUnavailableNotice,
 } from "../hooks/useShelfAutoStatus";
 import ShelfAutoStatusLine from "./ShelfAutoStatusLine";
+import { usePrepareBook } from "../hooks/usePrepareBook";
 import Toast from "./ui/Toast";
 import { useLongPress } from "../hooks/useLongPress";
 import { SortableBookItem } from "./BookSort";
@@ -64,7 +62,7 @@ function CoverImage({ src, alt, title }: { src: string | null; alt: string; titl
 
 const BookCard = memo(function BookCard({
   book, index, staggerEntrance, entranceSize, sortable, located, columns,
-  titleClass, authorClass, autoLine, coverage, onOpen, onContextMenu, onLongPress, actions,
+  titleClass, authorClass, autoLine, coverage, onOpen, onContextMenu, onLongPress, actions, onPrepare,
 }: BookCardMemoProps) {
   const { t } = useTranslation();
   // A virtualized card can mount again during the same shelf visit.
@@ -158,6 +156,7 @@ const BookCard = memo(function BookCard({
           title={book.title}
           compact={columns === 3}
           actions={actions}
+          onPrepare={(chapters) => onPrepare(book, chapters)}
           className="mt-1"
         />
       )}
@@ -215,13 +214,11 @@ interface BookGridProps {
 }
 
 export default function BookGrid({ books, total, hasMore, loadMore, loadingMore, activeCollectionId, onBooksChanged, columns, trailing, sortable = false, onArrange, locatedBookId }: BookGridProps) {
-  const { t, i18n } = useTranslation();
   const requestOpen = useBookOpenGate();
   const navigate = useNavigate();
   const coverageOf = useShelfCoverage();
   const autoStatus = useShelfAutoStatus();
-  const [notice, setNotice] = useState<string | null>(null);
-  const noticeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const { prepare, notice } = usePrepareBook(autoStatus.actions);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -231,33 +228,6 @@ export default function BookGrid({ books, total, hasMore, loadMore, loadingMore,
   const [editBook, setEditBook] = useState<Book | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Book | null>(null);
   const [indexBookId, setIndexBookId] = useState<string | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-    };
-  }, []);
-
-  const showNotice = (message: string) => {
-    setNotice(message);
-    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-    noticeTimerRef.current = setTimeout(() => setNotice(null), 3200);
-  };
-
-  const handlePrepareWholeBook = (book: Book) => {
-    if (book.available === false) {
-      showNotice(wholeBookUnavailableNotice(t, i18n.language));
-      return;
-    }
-    if (book.file_missing) {
-      showNotice(wholeBookMissingFileNotice(t, i18n.language));
-      return;
-    }
-    const outcome = autoStatus.actions.prepareWholeBook(book.id);
-    if (outcome === "no_background_model") {
-      showNotice(wholeBookNoModelNotice(t, i18n.language));
-    }
-  };
 
   // The staggered entrance, decided once at mount and never revisited.
   const [staggerEntrance] = useState(() => !shelfEntranceSpent);
@@ -361,6 +331,7 @@ export default function BookGrid({ books, total, hasMore, loadMore, loadingMore,
             onContextMenu={handleContextMenu}
             onLongPress={handleLongPress}
             actions={autoStatus.actions}
+            onPrepare={prepare}
           />;
         }}
       </ShelfWindow>
@@ -387,15 +358,15 @@ export default function BookGrid({ books, total, hasMore, loadMore, loadingMore,
             setContextMenu(null);
             navigate(`/book/${id}`);
           }}
-          onPrepareWholeBook={
-            isPendingPreparation(contextMenu.book)
-              ? undefined
-              : () => {
-                const book = contextMenu.book;
-                setContextMenu(null);
-                handlePrepareWholeBook(book);
-              }
-          }
+          prepare={isPendingPreparation(contextMenu.book) ? undefined : {
+            view: autoStatus.statusOf(contextMenu.book.id),
+            actions: autoStatus.actions,
+            onPrepare: (chapters) => {
+              const book = contextMenu.book;
+              setContextMenu(null);
+              prepare(book, chapters);
+            },
+          }}
           onMarkFinished={async () => {
             await markFinished(contextMenu.book.id);
             setContextMenu(null);

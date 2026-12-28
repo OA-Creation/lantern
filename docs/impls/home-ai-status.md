@@ -74,6 +74,9 @@ Desktop: a popover under the line. Touch: a bottom sheet.
 - **What the shelf says about chapters.** `chapters/status.rs` adds `chapters`
   to the status: how many are ready, which, how far the last order is. The
   whole book, once asked for, speaks in its place unless it rests.
+- **The menu.** 「整理这本书」 in a book's menu (`PrepareBookSubmenu.tsx`) asks for
+  the whole book, the next 20 or 50 chapters, or two typed numbers. Every
+  screen asks through `usePrepareBook`, which says why when nothing comes of it.
 - **Pause.** `pause_shelf_auto_status` marks the ledger entry or the chapter
   order as paused, so that neither a launch nor a timer takes it up, and ends
   the run: `ai/pause.rs` lets no new request out, while those on their way are

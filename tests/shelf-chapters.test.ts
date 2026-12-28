@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { shelfAutoView, showsShelfAutoLine, type ShelfAutoStatus, type ShelfChapters } from "../src/hooks/useShelfAutoStatus.ts";
-import { chapterRunsLabel, nextRun, readyOfOrder } from "../src/utils/shelfChapters.ts";
+import { chapterDigits, chapterRunsLabel, nextRun, readyOfOrder, typedRun } from "../src/utils/shelfChapters.ts";
 
 const copy = JSON.parse(readFileSync(new URL("../src/i18n/zh.json", import.meta.url), "utf8"));
 const t = (key: string, values?: Record<string, unknown>) =>
@@ -37,4 +37,21 @@ test("a paused book stays paused while background work is held", () => {
   assert.equal(shelfAutoView(status, hold).state, "queued");
   assert.equal(shelfAutoView({ ...status, paused: false }, hold).state, "failed");
   assert.ok(showsShelfAutoLine(shelfAutoView({ ...status, state: "done" }, null), true), "also of a book being read");
+});
+
+test("two typed numbers make a run, or say what is wrong with them", () => {
+  const of = (first: string, last: string) => typedRun(first, last, 364);
+  assert.deepEqual(of("200", "230"), { run: [200, 230], problem: null });
+  assert.deepEqual(of("7", "7").run, [7, 7]);
+  for (const [first, last] of [["", ""], ["200", ""], ["", "9"]]) {
+    assert.deepEqual(of(first, last), { run: null, problem: null }, `${first}-${last}`);
+  }
+  assert.equal(of("230", "200").problem, "swapped");
+  assert.equal(of("100", "20").problem, "swapped");
+  assert.equal(typedRun("200", "2", 364, true).problem, null, "it may become 230");
+  assert.equal(typedRun("8", "1", 364, true).problem, null, "it may become 15");
+  assert.equal(typedRun("230", "200", 364, true).problem, "swapped", "nothing longer is in the book");
+  assert.equal(of("350", "400").problem, "pastEnd");
+  assert.equal(of("0", "").problem, "fromOne");
+  assert.equal(chapterDigits("１３a0"), "130");
 });
