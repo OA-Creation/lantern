@@ -1,7 +1,7 @@
 // @browser-test
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -123,7 +123,10 @@ test("a saved word opens its list alone, a watched one its card", { timeout: 150
       },
     }],
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    await rm(cacheDir, { recursive: true, force: true });
+  });
   await server.listen();
   for (const { name, window: size, query } of CASES) {
     await t.test(name, async (t) => {
