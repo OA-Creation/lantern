@@ -110,7 +110,8 @@ where
         return Ok(first);
     }
     still_wanted()?;
-    match ask(translate_prompt(what, code, &first)).await {
+    let translation = ask(translate_prompt(what, code, &first));
+    match crate::ai::pause::go_through(translation).await {
         Ok((second, _)) if in_script_of(code, &second) => Ok(second),
         Err(error) if error.to_string().contains("AI_REQUEST_CANCELLED") => Err(error),
         _ => Ok(first),

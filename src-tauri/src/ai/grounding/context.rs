@@ -887,6 +887,10 @@ fn apply_task_outcome(
             }
         }
         ContextLineOutcome::NotAsked => {}
+        // Not a failure of the service: the answers still on their way count.
+        ContextLineOutcome::Failed(error) if crate::ai::pause::is_paused() => {
+            left.get_or_insert(error);
+        }
         ContextLineOutcome::Failed(error) => {
             // A refusal of this one passage says nothing about the others.
             let about_this_passage = matches!(
@@ -941,6 +945,9 @@ async fn run_context_line_tasks<R: Runtime>(
     for (_, section_tasks) in by_section {
         if !context_lines_enabled(db) {
             return Ok(None);
+        }
+        if left.is_some() && crate::ai::pause::is_paused() {
+            return Ok(left);
         }
         let mut iter = section_tasks.into_iter();
         let Some(first) = iter.next() else {
@@ -2839,6 +2846,78 @@ mod tests {
             max_in_flight.load(Ordering::SeqCst) >= 2,
             "post-warmup chunks in a section must run concurrently"
         );
+    }
+
+    #[tokio::test]
+    async fn a_pause_keeps_every_answer_that_is_on_its_way() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        let _turn = lock_context_run_for_test().await;
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let ids: Vec<String> = (0..150).map(|n| format!("c{n}")).collect();
+        let chunks: Vec<_> =
+            ids.iter().zip(0..).map(|(id, n)| (n / 140, n, id.as_str(), id.as_str())).collect();
+        insert_test_book_and_chunks(&db, "book-pause", &chunks);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&calls);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let served = Arc::clone(&served);
+                tokio::spawn(async move {
+                    if read_http_json_body(&mut stream).await.is_none() {
+                        return;
+                    }
+                    // The later ones take longer: many are out at the pause.
+                    let nth = served.fetch_add(1, Ordering::SeqCst) as u64;
+                    tokio::time::sleep(std::time::Duration::from_millis(10 * nth)).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ANSWER}",
+                        ANSWER.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let profile = router::create_profile_with_api_mode(
+            &db, "Fake".into(), "custom".into(), "api_key".into(), Some(base),
+            "chat_completions".into(), "model-a".into(), 0.2, None, false, None, true,
+        )
+        .unwrap();
+        router::add_credential(&db, &secrets, profile.id.clone(), "Key".into(), "secret".into())
+            .unwrap();
+        let tasks = chunks
+            .iter()
+            .map(|(section, _, id, text)| ContextLineTask {
+                section_index: *section,
+                chunk_id: id.to_string(),
+                messages: user_messages("h", "p", "w", text),
+                key: None,
+            })
+            .collect();
+
+        let app = tauri::test::mock_app();
+        let (pause, paused) = tokio::sync::watch::channel(false);
+        let mut done = 0;
+        let run = run_context_line_tasks(
+            app.handle(), &db, &secrets, "book-pause", &profile.id, 16, tasks, 150, &mut done, None,
+        );
+        let press = async {
+            while calls.load(Ordering::SeqCst) < 20 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            pause.send_replace(true);
+        };
+        let (left, ()) = tokio::join!(crate::ai::pause::scope(paused, run), press);
+        assert!(left.unwrap().is_some());
+        let sent = calls.load(Ordering::SeqCst);
+        assert!((20..=36).contains(&sent), "{sent} sent");
+        assert_eq!(done, sent, "each one paid for has its line");
     }
 
     #[test]
