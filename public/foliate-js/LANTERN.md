@@ -538,5 +538,5 @@ other places on the screen.
 
 `view.js` asks `markAnswersTap(value)`, when the app has set it, before a tap
 counts as a hit on a mark. Lantern answers no for a mark that opens nothing (a
-note, the sentence being read aloud, the flash after a jump), so the tap reaches
+note, a word on the watchlist, the sentence being read aloud, the flash after a jump), so the tap reaches
 the highlight or the word under it. Tested in `tests/mark-tap-through.test.ts`.

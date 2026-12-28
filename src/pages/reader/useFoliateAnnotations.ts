@@ -165,6 +165,8 @@ export type FoliateMarker = {
   fade?: "full" | "faded";
   /** Stored location, when the visible marker was narrowed from a sentence CFI. */
   sourceLocation?: string;
+  /** Drawn, but opens nothing of its own: a tap on it is a tap on the word. */
+  tapsThrough?: boolean;
 };
 type AppliedAnnotation = { color: string; styleKind: AnnotationStyleKind };
 
@@ -294,17 +296,41 @@ function screenOfRange(range: Range, screenSize: number, alongBlockAxis: boolean
 }
 /**
  * Whether tapping the mark at `value` opens something, from the same lists the
- * `show-annotation` handler looks it up in. Any other mark — a note, the
- * sentence being read aloud, the flash after a jump — is only seen: the tap
+ * `show-annotation` handler looks it up in. Any other mark — a note, a word on
+ * the watchlist, the sentence being read aloud, the flash after a jump — is
+ * only seen: the tap
  * belongs to the word, whose card it would otherwise close. Asked by location,
  * because a flash replaces the highlight it lands on.
  */
 export function markAnswersTap(
   value: string,
-  markers: ReadonlyMap<string, unknown>,
+  markers: ReadonlyMap<string, Pick<FoliateMarker, "tapsThrough">>,
   highlights: ReadonlyArray<Pick<Highlight, "cfi_range">>,
 ): boolean {
-  return markers.has(value) || highlights.some((highlight) => highlight.cfi_range === value);
+  const marker = markers.get(value);
+  return (marker !== undefined && !marker.tapsThrough)
+    || highlights.some((highlight) => highlight.cfi_range === value);
+}
+
+/**
+ * The mark under a vocabulary word. Tapping one opens the vocabulary list, which
+ * leaves watchlist words out, so theirs lets the tap through to the word —
+ * unless `drawn`, the mark already at this place, is the same word saved on
+ * another device: sync can leave a row of each kind, and the saved one answers.
+ */
+export function vocabMarker(
+  word: Pick<DictionaryWord, "cfi" | "list_status">,
+  color: string,
+  drawn?: FoliateMarker,
+): FoliateMarker {
+  const watched = word.list_status === "watchlist";
+  if (watched && drawn?.kind === "vocab" && !drawn.tapsThrough) return { ...drawn, color };
+  return {
+    color,
+    kind: "vocab",
+    sourceLocation: word.cfi ?? undefined,
+    tapsThrough: watched,
+  };
 }
 
 export function drawFoliateAnnotation(
@@ -689,13 +715,7 @@ export function useFoliateAnnotations({
         const mark = wordMarkerForMastery(word.mastery);
         if (!mark || !settings[mark.visibility]) continue;
         const visibleCfi = visibleWordLocation(word.cfi, word.word);
-        if (visibleCfi) {
-          next.set(visibleCfi, {
-            color: mark.color,
-            kind: "vocab",
-            sourceLocation: word.cfi,
-          });
-        }
+        if (visibleCfi) next.set(visibleCfi, vocabMarker(word, mark.color, next.get(visibleCfi)));
       }
     }
     autoMarkersRef.current = next;

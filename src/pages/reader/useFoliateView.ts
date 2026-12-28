@@ -1305,7 +1305,7 @@ export function useFoliateView({
           }
         });
         const marker = autoMarkersRef.current.get(value);
-        if (marker?.kind === "vocab") {
+        if (marker?.kind === "vocab" && !marker.tapsThrough) {
           if (!annotationClickShouldNavigate(ownerDocument?.getSelection() ?? null)) return;
           setActiveVocabCfi(marker.sourceLocation ?? value);
           setTracesTab("vocab");
