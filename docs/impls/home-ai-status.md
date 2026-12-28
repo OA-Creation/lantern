@@ -71,6 +71,9 @@ Desktop: a popover under the line. Touch: a bottom sheet.
   a chapter goes by: a file with only 「Part Two」 goes with the chapter after
   it, the publisher's pages at either end have none, and a PDF counts pages.
   `get_book_chapter_choice` gives the menu the count and where 「接着往后」 begins.
+- **What the shelf says about chapters.** `chapters/status.rs` adds `chapters`
+  to the status: how many are ready, which, how far the last order is. The
+  whole book, once asked for, speaks in its place unless it rests.
 - **Pause.** `pause_shelf_auto_status` marks the ledger entry or the chapter
   order as paused, so that neither a launch nor a timer takes it up, and ends
   the run: `ai/pause.rs` lets no new request out, while those on their way are

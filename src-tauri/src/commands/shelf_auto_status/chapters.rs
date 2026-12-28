@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use super::*;
 
 mod numbering;
+pub(super) mod status;
 
 const PREFIX: &str = "shelf_chapters_";
 
@@ -267,19 +268,24 @@ pub(super) fn try_again(db: &Db, book_id: &str, paused_too: bool) -> AppResult<b
     Ok(again.unwrap_or(false))
 }
 
+/// The books that have chapters noted.
+fn books(conn: &Connection) -> AppResult<Vec<String>> {
+    let mut statement =
+        conn.prepare("SELECT id FROM books WHERE ?1 || id IN (SELECT key FROM settings)")?;
+    let books = statement
+        .query_map(params![PREFIX], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(books)
+}
+
 /// The books whose order is to be gone on with at launch.
 pub(super) fn unfinished(db: &Db) -> AppResult<Vec<String>> {
     let conn = db.reader();
     if !background_chosen(&conn) {
         return Ok(Vec::new());
     }
-    let mut statement =
-        conn.prepare("SELECT id FROM books WHERE ?1 || id IN (SELECT key FROM settings)")?;
-    let books = statement
-        .query_map(params![PREFIX], |row| row.get(0))?
-        .collect::<Result<Vec<String>, _>>()?;
     let mut unfinished = Vec::new();
-    for book_id in books {
+    for book_id in books(&conn)? {
         if read(&conn, &book_id)?.is_some_and(|chapters| chapters.unfinished()) {
             unfinished.push(book_id);
         }
@@ -287,9 +293,12 @@ pub(super) fn unfinished(db: &Db) -> AppResult<Vec<String>> {
     Ok(unfinished)
 }
 
-/// Whether the book has an order that is not at its end.
+/// Whether the book has an order that is not at its end. One for a text that
+/// was replaced since is no order any more.
 pub(super) fn has_open(conn: &Connection, book_id: &str) -> AppResult<bool> {
-    Ok(read(conn, book_id)?.is_some_and(|chapters| chapters.open()))
+    let text = indexed_text(conn, book_id)?;
+    let ours = |chapters: &Chapters| text.as_ref().is_none_or(|text| *text == chapters.text);
+    Ok(read(conn, book_id)?.is_some_and(|chapters| chapters.open() && ours(&chapters)))
 }
 
 /// 「暂停」: whether there was anything to pause.
@@ -505,6 +514,7 @@ async fn run_chapters<R: Runtime>(
             let mut left = now.asked.difference(&now.ready);
             left.find(|section| !broke_off && !tried.contains(*section)).copied()
         });
+        with_runner(|runner| runner.section = next);
         let Some(section) = next else {
             end_pass(db, book_id, ours, CHAPTERS, |now| Pass {
                 missing: !now.asked.is_subset(&now.ready),
@@ -514,6 +524,7 @@ async fn run_chapters<R: Runtime>(
             emit(app, book_id);
             return Ok(Ran::Finished);
         };
+        emit(app, book_id);
         let text_of = sections.iter().filter(|one| one.section_index == section);
         let text_of: Vec<SectionText> = text_of.cloned().collect();
         if !looked && jobs.contains(&pregloss::JOB_ID) {
@@ -554,7 +565,6 @@ async fn run_chapters<R: Runtime>(
             End::Leave => return Ok(Ran::NotReady),
         }
         tried.insert(section);
-        emit(app, book_id);
     }
 }
 

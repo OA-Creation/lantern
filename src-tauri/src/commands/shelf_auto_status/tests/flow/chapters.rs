@@ -56,6 +56,13 @@ impl Shelf {
         });
     }
 
+    fn wait_for_a_try(&self) {
+        self.change(|chapters| {
+            let retry = Retry { tries: 1, at: i64::MAX, error: String::new() };
+            chapters.order.retry.insert(CHAPTERS.to_string(), retry);
+        });
+    }
+
     fn change(&self, change: impl FnOnce(&mut Chapters)) {
         chapters::update(&self.db, BOOK, change).unwrap();
     }
@@ -515,4 +522,117 @@ async fn the_menu_goes_on_after_what_is_ready_or_being_prepared() {
         (choice.pages, choice.count, choice.next)
     };
     assert_eq!((at(2), at(9)), ((true, 4, Some(3)), (true, 4, None)));
+}
+
+#[tokio::test]
+async fn the_shelf_says_how_far_the_chosen_chapters_are() {
+    let shelf = shelf().await;
+    let said = |runner: &RunnerView| shelf_statuses(&shelf.db, None, runner).unwrap().pop();
+    let now = || {
+        let status = said(&RunnerView::default()).unwrap();
+        (status.state, status.paused, status.chapters.unwrap())
+    };
+    assert_eq!(said(&RunnerView::default()), None);
+    shelf.ask(&[1, 2]);
+    shelf.change(|chapters| {
+        chapters.ready.insert(1);
+    });
+    let runner = RunnerView {
+        current: Some(BOOK.to_string()),
+        section: Some(2),
+        ..RunnerView::default()
+    };
+    let status = said(&runner).unwrap();
+    let chapters = status.chapters.unwrap();
+    assert_eq!((status.state, status.items.len()), (AutoState::Running, 0));
+    assert_eq!((chapters.asked_ranges, chapters.total), (vec![[2, 3]], 2));
+    assert_eq!((chapters.done, chapters.current), (1, Some(3)));
+    assert_eq!((chapters.ready, chapters.count, chapters.ready_ranges), (1, 4, vec![[2, 2]]));
+    assert_eq!(now().0, AutoState::Queued);
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert_eq!((now().0, now().1), (AutoState::Queued, true));
+
+    // The whole book speaks for itself, unless it rests while chapters go on.
+    shelf.whole_book();
+    assert_eq!(said(&RunnerView::default()).unwrap().chapters, None);
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert!(said(&RunnerView::default()).unwrap().paused);
+    shelf.ask(&[2]);
+    assert_eq!((now().0, now().1, now().2.total), (AutoState::Queued, false, 1));
+    shelf.run().await;
+    assert_eq!(said(&RunnerView::default()).unwrap().chapters, None);
+    shelf.sql("DELETE FROM settings WHERE key = 'shelf_auto_status'");
+    let (state, _, chapters) = now();
+    assert_eq!((state, chapters.ready, chapters.ready_ranges), (AutoState::Done, 2, vec![[2, 3]]));
+    shelf.change(|chapters| {
+        chapters.ready.insert(0);
+        chapters.text = "another".to_string();
+    });
+    assert_eq!(said(&RunnerView::default()), None, "of another text");
+}
+
+#[tokio::test]
+async fn what_the_shelf_says_is_what_goes_on() {
+    let shelf = shelf().await;
+    let now = || {
+        let status = shelf_statuses(&shelf.db, None, &RunnerView::default()).unwrap().pop().unwrap();
+        (status.state, status.paused, status.chapters.map(|chapters| chapters.total))
+    };
+    shelf.whole_book();
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    shelf.ask(&[1, 2]);
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert_eq!(now(), (AutoState::Queued, true, Some(2)), "both rest: the chapters speak");
+    take_up(&shelf.db, &[BOOK.to_string()], true).unwrap();
+    assert_eq!(now(), (AutoState::Queued, false, Some(2)), "and it is they that go on");
+    shelf.run().await;
+    let (_, paused, chapters) = now();
+    assert_eq!((paused, chapters), (true, None), "then the whole book, still at rest");
+
+    // An order for a text that was replaced since stands in nobody's way.
+    shelf.ask(&[3]);
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    shelf.change(|chapters| chapters.text = "another".to_string());
+    assert_eq!((now().1, now().2), (true, None));
+    take_up(&shelf.db, &[BOOK.to_string()], true).unwrap();
+    assert_eq!((now().1, now().2), (false, None), "the whole book goes on");
+}
+
+#[tokio::test]
+async fn an_order_without_an_index_still_says_how_it_stands() {
+    let shelf = shelf().await;
+    let now = || {
+        let status = shelf_statuses(&shelf.db, None, &RunnerView::default()).unwrap().pop();
+        status.map(|status| (status.state, status.paused, status.chapters.unwrap()))
+    };
+    shelf.ask(&[1]);
+    shelf.sql("UPDATE book_index_state SET status = 'building'");
+    let (state, _, chapters) = now().unwrap();
+    assert_eq!((state, chapters.count, chapters.total), (AutoState::Queued, 0, 0));
+    chapters::cannot_be_read(&shelf.db, BOOK).unwrap();
+    let (state, _, chapters) = now().unwrap();
+    assert_eq!((state, chapters.error.as_deref()), (AutoState::Failed, Some("AI_INDEX_NOT_READY")));
+    chapters::try_again(&shelf.db, BOOK, false).unwrap();
+    rest(&shelf.db, BOOK).unwrap();
+    assert!(now().unwrap().1);
+    shelf.change(|chapters| chapters.asked.clear());
+    assert!(now().is_none());
+}
+
+#[tokio::test]
+async fn a_book_given_up_waiting_for_is_woken_by_its_text() {
+    let shelf = shelf().await;
+    let waits = || left_waiting(&shelf.db, BOOK);
+    assert!(!waits());
+    shelf.ask(&[1]);
+    assert!(waits());
+    shelf.wait_for_a_try();
+    assert!(!waits(), "the timer starts it");
+    shelf.whole_book();
+    assert!(waits());
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert!(!waits(), "the reader paused it");
+    shelf.whole_book();
+    shelf.run().await;
+    assert!(!waits(), "done");
 }

@@ -144,6 +144,7 @@ fn a_reading_aid_under_way_shows_its_sections() {
     let runner = RunnerView {
         current: Some("book".to_string()),
         job: Some("pregloss".to_string()),
+        section: None,
     };
     let list = load_statuses(&db, None, &runner).unwrap();
     let pregloss = list[0]
@@ -166,6 +167,7 @@ fn the_book_the_runner_is_on_reads_as_running_with_its_chunk_count() {
     let runner = RunnerView {
         current: Some("book".to_string()),
         job: None,
+        section: None,
     };
     let list = load_statuses(&db, None, &runner).unwrap();
     assert_eq!(list[0].state, AutoState::Running);
