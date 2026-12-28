@@ -9,8 +9,8 @@ emulator (GitHub ubuntu runner, L2). One APK, one boot, six steps in order:
 | zone | `android-smoke-zone.sh` | The time zone the app logged at start is the emulator's, Asia/Shanghai, not UTC (`src/time.rs`). The emulator is switched before install (AlarmManager through the shell; a snapshot keeps the zone it was saved in) and put back afterwards, so the later steps run in the zone they always had |
 | import | `android-import-check.sh` | Public-domain EPUBs arrive through the system picker and through "Open with" |
 | reading | `android-smoke-check.mjs` | Swipe forward/back and a right-edge tap turn pages, a swipe exactly one page; a tapped word opens its card with the dictionary entry; the card's pronounce button starts speech; a settings stepper, the reading position and the library survive `am force-stop` and a relaunch |
-| speech | `android-speech-check.sh` | Read aloud through the system TTS engine: voices, speak to the end, pause/resume, cancel |
 | restart | `android-smoke-restart.sh` | A book opened from another app arrives although Android restarts Lantern's screen while it starts (five cold starts under font size changes) |
+| speech | `android-speech-check.sh` | Read aloud through the system TTS engine: voices, speak to the end, pause/resume, cancel |
 
 Touches are real (`adb shell input`), converted from CSS pixels through the WebView's on-screen
 bounds and `devicePixelRatio`; the page is read back over the debug WebView's DevTools socket. The
