@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -22,6 +22,34 @@ export interface ShelfAutoItem {
   error?: string;
 }
 
+/** Mirrors `ChapterStatus` (`shelf_auto_status/chapters/status.rs`). */
+export interface ShelfChapters {
+  /** The numbers are pages, not chapters. */
+  pages: boolean;
+  count: number;
+  ready: number;
+  /** First and last of each run. */
+  readyRanges: [number, number][];
+  /** The last order. */
+  askedRanges: [number, number][];
+  total: number;
+  done: number;
+  current?: number;
+  /** Where 「接着往后」 begins. */
+  next?: number;
+  error?: string;
+}
+
+/** What the reader can do about a book's background work. */
+export interface ShelfAutoActions {
+  retry: (bookId: string) => void;
+  pause: (bookId: string) => void;
+  /** 「继续」: the only retry that ends a pause. */
+  goOn: (bookId: string) => void;
+  prepareChapters: (bookId: string, first: number, last: number) => void;
+  prepareWholeBook: (bookId: string) => PrepareWholeBookResult;
+}
+
 /** Mirrors `ShelfAutoStatus`. */
 export interface ShelfAutoStatus {
   bookId: string;
@@ -31,6 +59,8 @@ export interface ShelfAutoStatus {
   wholeBook?: boolean;
   /** The reader paused it: only the reader takes it up again. */
   paused?: boolean;
+  /** Only some chapters were asked for: `items` is empty. */
+  chapters?: ShelfChapters;
 }
 
 /** What a card shows: the book's status, with background work held for the reader folded in. */
@@ -170,7 +200,7 @@ export function formatShelfAutoDoneLine(view: ShelfAutoView, t: Translator, comp
 export function showsShelfAutoLine(view: ShelfAutoView | null, everOpened: boolean): view is ShelfAutoView {
   if (!view) return false;
   // A book prepared via 「整理整本书」 keeps 「✓ 整理好了」 visible even after opening.
-  if (view.wholeBook) return true;
+  if (view.wholeBook || view.chapters) return true;
   // A book being read goes back to its progress the moment it is done.
   return !(view.state === "done" && everOpened);
 }
@@ -228,7 +258,7 @@ export function markShelfAutoStatusSeen(bookId: string): Promise<void> {
  */
 export function shelfAutoView(status: ShelfAutoStatus, hold: AiServiceFailure | null): ShelfAutoView {
   const finished = status.items.filter((item) => item.state === "done").length;
-  const held = hold && status.state !== "done" ? hold : null;
+  const held = hold && status.state !== "done" && !status.paused ? hold : null;
   return { ...status, state: held ? "failed" : status.state, hold: held, finished };
 }
 
@@ -246,8 +276,7 @@ export function shelfAutoView(status: ShelfAutoStatus, hold: AiServiceFailure | 
  */
 export function useShelfAutoStatus(): {
   statusOf: (bookId: string) => ShelfAutoView | null;
-  retry: (bookId: string) => void;
-  prepareWholeBook: (bookId: string) => PrepareWholeBookResult;
+  actions: ShelfAutoActions;
 } {
   const { settings } = useSettings();
   const backgroundId = settings.ai_background_profile_id;
@@ -371,5 +400,21 @@ export function useShelfAutoStatus(): {
     [backgroundId, reloadHold],
   );
 
-  return { statusOf, retry, prepareWholeBook };
+  const actions = useMemo<ShelfAutoActions>(() => ({
+    retry,
+    prepareWholeBook,
+    pause: (bookId) => {
+      invoke("pause_shelf_auto_status", { bookId }).catch(() => {});
+    },
+    goOn: (bookId) => {
+      reloadHold();
+      invoke("retry_shelf_auto_status", { bookIds: [bookId], goOn: true }).catch(() => {});
+    },
+    prepareChapters: (bookId, first, last) => {
+      reloadHold();
+      invoke("prepare_book_chapters", { bookId, first, last }).catch(() => {});
+    },
+  }), [retry, prepareWholeBook, reloadHold]);
+
+  return { statusOf, actions };
 }

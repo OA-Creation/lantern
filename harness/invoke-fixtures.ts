@@ -1826,7 +1826,8 @@ export const FIXTURES: Record<string, Fixture> = {
   // the unread book getting ready, the text book waiting, the book being read
   // stopped on its quota; `?shelfauto=done`: the unread book ready;
   // `?shelfauto=retry`: broken off and waiting for its next try, and ready
-  // with a few parts skipped.
+  // with a few parts skipped; `?shelfauto=chapters-<running|paused|done|
+  // retrying|failed>`: only some chapters, with the whole book at rest beside it.
   list_shelf_auto_status: (a: Args) => {
     const mode = new URLSearchParams(window.location.search).get("shelfauto");
     if (!mode) return [];
@@ -1836,7 +1837,37 @@ export const FIXTURES: Record<string, Fixture> = {
         state: states[index],
         ...extra[index],
       }));
-    const rows = mode === "done"
+    const some = mode.startsWith("chapters-") ? mode.slice(9) : null;
+    const ready = some === "done" ? 149 : 137;
+    const rows = some
+      ? [
+        {
+          bookId: "book-epub-reading",
+          state: some === "paused" ? "queued" : some,
+          paused: some === "paused",
+          items: [],
+          chapters: {
+            pages: false,
+            count: 364,
+            ready: ready - 129,
+            readyRanges: [[130, ready]],
+            askedRanges: [[130, 149]],
+            total: 20,
+            done: ready - 129,
+            current: some === "running" ? 138 : undefined,
+            next: 150,
+            error: some === "retrying" || some === "failed" ? "AI error: AI_ROUTE_FAILED" : undefined,
+          },
+        },
+        {
+          bookId: "book-text-reading",
+          state: "queued",
+          wholeBook: true,
+          paused: true,
+          items: items(["done", "queued", "queued", "queued", "queued"]),
+        },
+      ]
+      : mode === "done"
       ? [{ bookId: "book-pdf-unread", state: "done", items: items(["done", "done", "done", "done", "done"]) }]
       : mode === "retry"
       ? [
