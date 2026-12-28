@@ -25,8 +25,10 @@ import { deriveBookIndexState, type BookIndexState, type IndexDetails } from "./
 import { anchorTransformOrigin } from "./motion";
 import { isPaletteRowActivation } from "./command-palette/palette-model";
 import { platform } from "../services/platform";
-import { prepareWholeBookLabel, type ChapterChoice } from "../hooks/useShelfAutoStatus";
-import PrepareBookSubmenu, { PREPARE_SUBMENU_WIDTH, type PrepareMenu } from "./PrepareBookSubmenu";
+import type { ChapterChoice } from "../hooks/useShelfAutoStatus";
+import { useChapterChoice } from "../hooks/usePrepareBook";
+import { choosePrepareRow, prepareRows, type PrepareMenu } from "../utils/prepareRows";
+import PrepareBookSubmenu, { PREPARE_SUBMENU_WIDTH } from "./PrepareBookSubmenu";
 import type { ChromeRect } from "../services/native-ios-chrome/core";
 import {
   buildBookContextMenuNodes,
@@ -126,7 +128,6 @@ export default function BookContextMenu({
 }: BookContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [submenu, setSubmenu] = useState<Submenu | null>(null);
-  const [choice, setChoice] = useState<ChapterChoice | null>(null);
   const [newName, setNewName] = useState("");
   const [creatingNew, setCreatingNew] = useState(false);
   const { collections, create, addBook, removeBook } = useCollections();
@@ -165,15 +166,7 @@ export default function BookContextMenu({
     return () => { disposed = true; };
   }, [bookId]);
 
-  const canPrepare = Boolean(prepare) && !useNative;
-  useEffect(() => {
-    if (!canPrepare) return;
-    let disposed = false;
-    invoke<ChapterChoice>("get_book_chapter_choice", { bookId })
-      .then((found) => { if (!disposed) setChoice(found); })
-      .catch(() => {});
-    return () => { disposed = true; };
-  }, [bookId, canPrepare]);
+  const choice = useChapterChoice(prepare && !useNative ? bookId : null);
 
   useEffect(() => {
     if (useNative) return;
@@ -311,6 +304,14 @@ export default function BookContextMenu({
           activeCollections = [];
         }
       }
+      // The menu does not wait long for the numbers; without them it still
+      // has the whole book.
+      const chapterChoice = current.prepare
+        ? await Promise.race([
+          invoke<ChapterChoice>("get_book_chapter_choice", { bookId: current.bookId }).catch(() => null),
+          new Promise<null>((resolve) => { setTimeout(() => resolve(null), 400); }),
+        ])
+        : null;
       if (disposed) return;
 
       const nodes = buildBookContextMenuNodes({
@@ -319,15 +320,15 @@ export default function BookContextMenu({
         collections: activeCollections,
         activeCollectionId: current.activeCollectionId,
         hasOpenInNewWindow: Boolean(platform.hasWindow && current.onOpenInNewWindow),
-        hasPrepareWholeBook: Boolean(current.prepare),
+        prepareRows: current.prepare
+          ? prepareRows(current.prepare.view, chapterChoice, current.t, current.language)
+          : [],
         hasArrange: Boolean(current.onArrange),
         hasEmbeddingIndex: platform.hasEmbeddingIndex,
         labels: {
           openInNewWindow: current.t("bookMenu.openInNewWindow"),
           viewDetails: current.t("bookMenu.viewDetails"),
-          prepareWholeBook: current.prepare
-            ? prepareWholeBookLabel(current.t, current.language)
-            : undefined,
+          prepareBook: current.t("bookMenu.prepareBook"),
           arrange: current.t("bookMenu.arrange"),
           currentlyReading: current.t("bookMenu.currentlyReading"),
           markFinished: current.t("bookMenu.markFinished"),
@@ -360,7 +361,9 @@ export default function BookContextMenu({
         onClose: latest.onClose,
         onOpenInNewWindow: latest.onOpenInNewWindow,
         onViewDetails: latest.onViewDetails,
-        onPrepareWholeBook: latest.prepare && (() => latest.prepare?.onPrepare(null)),
+        onPrepareRow: (id) => {
+          if (latest.prepare) choosePrepareRow(id, latest.bookId, latest.prepare, chapterChoice, latest.onClose);
+        },
         onArrange: latest.onArrange,
         onMarkReading: latest.onMarkReading,
         onMarkFinished: latest.onMarkFinished,
@@ -660,7 +663,7 @@ export default function BookContextMenu({
           onMouseEnter={coarsePointer ? undefined : keepSubmenu}
           onMouseLeave={coarsePointer ? undefined : leaveSubmenu}
         >
-          <PrepareBookSubmenu bookId={bookId} menu={prepare} choice={choice} onClose={onClose} />
+          <PrepareBookSubmenu bookId={bookId} menu={prepare} choice={choice} touch={coarsePointer} onClose={onClose} />
         </div>
       )}</Presence>
 

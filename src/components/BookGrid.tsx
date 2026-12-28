@@ -21,6 +21,7 @@ import {
 } from "../hooks/useShelfAutoStatus";
 import ShelfAutoStatusLine from "./ShelfAutoStatusLine";
 import { usePrepareBook } from "../hooks/usePrepareBook";
+import PrepareRangeSheet from "./PrepareRangeSheet";
 import Toast from "./ui/Toast";
 import { useLongPress } from "../hooks/useLongPress";
 import { SortableBookItem } from "./BookSort";
@@ -206,7 +207,7 @@ interface BookGridProps {
    */
   columns?: 2 | 3;
   sortable?: boolean;
-  /** Touch: the book menu's 整理顺序, which turns on the shelf's arranging mode. */
+  /** Touch: the book menu's 调整顺序, which turns on the shelf's arranging mode. */
   onArrange?: () => void;
   /** A book an import found already on the shelf: it wears its hover look
    *  (`data-located`) while `Home` scrolls to it. */
@@ -218,7 +219,7 @@ export default function BookGrid({ books, total, hasMore, loadMore, loadingMore,
   const navigate = useNavigate();
   const coverageOf = useShelfCoverage();
   const autoStatus = useShelfAutoStatus();
-  const { prepare, notice } = usePrepareBook(autoStatus.actions);
+  const { prepare, notice, chooser } = usePrepareBook(autoStatus.actions);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -366,6 +367,11 @@ export default function BookGrid({ books, total, hasMore, loadMore, loadingMore,
               setContextMenu(null);
               prepare(book, chapters);
             },
+            onChoose: (choice) => {
+              const book = contextMenu.book;
+              setContextMenu(null);
+              chooser.ask(book, choice);
+            },
           }}
           onMarkFinished={async () => {
             await markFinished(contextMenu.book.id);
@@ -431,6 +437,7 @@ export default function BookGrid({ books, total, hasMore, loadMore, loadingMore,
 
       {hasMore && <LoadMoreSentinel loadMore={loadMore} loadingMore={loadingMore} />}
 
+      <PrepareRangeSheet chooser={chooser} />
       <Presence>{notice && (
         <Toast icon={<AlertCircle size={14} className="shrink-0 text-text-muted" />}>
           {notice}

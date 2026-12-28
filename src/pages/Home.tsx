@@ -714,7 +714,7 @@ export default function Home() {
 
   const displayBooks = books;
   const canMoveBooks = activeFilter === "all" && !searchQuery && !debouncedSearchQuery && !loading && !sortSaving;
-  // Touch's way to reorder: the book menu's 整理顺序 shows a grip on every
+  // Touch's way to reorder: the book menu's 调整顺序 shows a grip on every
   // cover until 完成. Leaving the full, unsearched shelf ends it, since there is
   // nothing to arrange anywhere else. (`sortSaving` blinks during every move,
   // so it is not part of the test.)
@@ -1014,7 +1014,7 @@ export default function Home() {
   const shelfShowsNothing = !loading && !booksFailed && displayBooks.length === 0;
   const libraryEmpty = shelfShowsNothing && shelfFilter === "all" && !searchQuery;
 
-  // The drag hints speak to a mouse; a finger reorders through 整理顺序, and
+  // The drag hints speak to a mouse; a finger reorders through 调整顺序, and
   // gets its own line only while that is on.
   const shelfNotes = (
     <>
