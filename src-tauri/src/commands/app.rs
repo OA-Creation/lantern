@@ -1,12 +1,13 @@
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
+use crate::commands::remote_sync;
 use crate::commands::sync::{stop_for_reset, SyncState};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::platform::paths::resolve_log_dir;
 use crate::sync::writer::SyncWriter;
-use crate::{reset, sync, LocalDir};
+use crate::{reset, LocalDir};
 
 const MAX_WEBVIEW_LOG_SCOPE_CHARS: usize = 96;
 // Wide enough for a reader diagnostic line to carry a JS stack or the runtime
@@ -96,11 +97,12 @@ pub fn log_webview_warning(scope: String, message: String) {
 #[serde(rename_all = "camelCase")]
 pub struct ResetDataSummary {
     pub book_count: i64,
-    pub sync_enabled: bool,
+    /// See [`remote_sync::sync_channels`].
+    pub sync: Option<&'static str>,
 }
 
 /// What the first 重置全部数据 step lists: how many books go, and whether
-/// to explain that sync is switched off first.
+/// to explain that sync is switched off first and which copy stays.
 #[tauri::command]
 pub fn reset_data_summary(
     db: State<'_, Db>,
@@ -111,7 +113,7 @@ pub fn reset_data_summary(
         .query_row("SELECT COUNT(*) FROM books", [], |row| row.get(0))?;
     Ok(ResetDataSummary {
         book_count,
-        sync_enabled: sync::migration::is_sync_enabled(&local.0),
+        sync: remote_sync::sync_channels(&local.0),
     })
 }
 
@@ -120,6 +122,7 @@ pub fn reset_data_summary(
 /// relaunches the app as soon as this returns.
 #[tauri::command(async)]
 pub fn reset_all_data(
+    app: AppHandle,
     confirmation: String,
     local: State<'_, LocalDir>,
     sync_writer: State<'_, SyncWriter>,
@@ -133,5 +136,6 @@ pub fn reset_all_data(
     log::warn!("reset: 重置全部数据 requested");
     let _transition = sync_writer.begin_transition()?;
     stop_for_reset(&local.0, &sync_writer, &sync_state)?;
+    remote_sync::stop_for_reset(&app);
     reset::request(&local.0)
 }

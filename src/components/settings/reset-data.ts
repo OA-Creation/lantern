@@ -11,9 +11,18 @@ export function isResetConfirmed(typed: string): boolean {
   return typed.trim() === RESET_CONFIRMATION_WORD;
 }
 
+export type ResetSyncChannels = "icloud" | "webdav" | "both";
+
+export const RESET_SYNC_NOTE = {
+  icloud: "settings.reset.syncNote",
+  webdav: "settings.reset.syncNoteDrive",
+  both: "settings.reset.syncNoteBoth",
+} as const satisfies Record<ResetSyncChannels, string>;
+
 export interface ResetDataSummary {
   bookCount: number;
-  syncEnabled: boolean;
+  /** Which sync is on, so which copy stays; null with sync off. */
+  sync: ResetSyncChannels | null;
 }
 
 export type ResetStep = "closed" | "explain" | "confirm" | "resetting";

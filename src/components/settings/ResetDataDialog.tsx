@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
 import Dialog from "../ui/Dialog";
-import { isResetConfirmed, type ResetDataSummary, type ResetStep } from "./reset-data";
+import { isResetConfirmed, RESET_SYNC_NOTE, type ResetDataSummary, type ResetStep } from "./reset-data";
 
 interface ResetDataDialogProps {
   step: Exclude<ResetStep, "closed">;
@@ -84,9 +84,9 @@ export default function ResetDataDialog({
               <li>{t("settings.reset.itemAi")}</li>
               <li>{t("settings.reset.itemSettings")}</li>
             </ul>
-            {summary.syncEnabled && (
+            {summary.sync && (
               <p className="mt-3 rounded-md border border-border bg-bg-input px-3 py-2 text-caption leading-5 text-text-secondary">
-                {t("settings.reset.syncNote")}
+                {t(RESET_SYNC_NOTE[summary.sync])}
               </p>
             )}
             {onOpenBackup && (

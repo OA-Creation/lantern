@@ -94,6 +94,21 @@ pub fn drive_mode(local_dir: &Path) -> Option<DriveMode> {
     }
 }
 
+/// Which copies a reset leaves behind, for its dialog: `"icloud"`,
+/// `"webdav"`, `"both"`, or `None` with sync off.
+pub(crate) fn sync_channels(local_dir: &Path) -> Option<&'static str> {
+    if !migration::is_sync_enabled(local_dir) {
+        return None;
+    }
+    Some(if migration::is_webdav(local_dir) {
+        migration::METHOD_WEBDAV
+    } else if drive_mode(local_dir) == Some(DriveMode::AlongsideIcloud) {
+        "both"
+    } else {
+        "icloud"
+    })
+}
+
 /// The folder the transfer carries: the cloud-drive folder, or the iCloud
 /// folder when relaying.
 fn transfer_dir(local_dir: &Path) -> Option<PathBuf> {
@@ -145,6 +160,21 @@ impl RemoteSyncState {
     /// without holding this lock.
     pub fn client(&self) -> Option<runner::RemoteSyncClient> {
         self.with(RemoteSyncHandle::clone_sender)
+    }
+
+    /// Keep `handle` as the running transfer, unless `still_on` says sync was
+    /// turned off meanwhile: asked under the lock [`Self::take`] needs, so a
+    /// reset either finds the handle or keeps it from being kept.
+    fn install(&self, handle: RemoteSyncHandle, still_on: impl FnOnce() -> bool) -> bool {
+        let mut current = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if !still_on() {
+            handle.abort();
+            return false;
+        }
+        if let Some(old) = current.replace(handle) {
+            old.stop();
+        }
+        true
     }
 
     fn take(&self) -> Option<RemoteSyncHandle> {
@@ -283,8 +313,9 @@ pub fn start(app: &AppHandle, take_over: bool) -> AppResult<()> {
         Some(after_pass),
     );
     let state = app.state::<RemoteSyncState>();
-    if let Some(old) = state.handle.lock().unwrap_or_else(|e| e.into_inner()).replace(handle) {
-        old.stop();
+    if !state.install(handle, || drive_mode(&local_dir).is_some()) {
+        log::info!("remote sync: sync went off before the transfer started");
+        return Ok(());
     }
     // Events the engine publishes go up after the runner's debounce.
     let hook_app = app.clone();
@@ -300,6 +331,17 @@ fn stop(app: &AppHandle) {
     app.state::<SyncWriter>().set_on_published(None);
     if let Some(handle) = app.state::<RemoteSyncState>().take() {
         handle.stop();
+    }
+}
+
+/// Stop the transfer for 重置全部数据, a pass under way included: left to
+/// finish, it could download files into the folder while the next launch
+/// empties it. Nothing is deleted on the drive. Called once sync is marked
+/// off, so a transfer about to start does not ([`RemoteSyncState::install`]).
+pub(crate) fn stop_for_reset(app: &AppHandle) {
+    app.state::<SyncWriter>().set_on_published(None);
+    if let Some(handle) = app.state::<RemoteSyncState>().take() {
+        handle.abort();
     }
 }
 
@@ -1390,11 +1432,13 @@ mod tests {
             alongside_icloud,
         };
         assert_eq!(drive_mode(local.path()), None);
+        assert_eq!(sync_channels(local.path()), None);
         migration::set_webdav_dir(local.path()).unwrap();
         migration::set_sync_enabled(local.path(), true).unwrap();
         assert_eq!(drive_mode(local.path()), None, "no account");
         write_account(local.path(), &account(false)).unwrap();
         assert_eq!(drive_mode(local.path()), Some(DriveMode::Alone));
+        assert_eq!(sync_channels(local.path()), Some("webdav"));
         // An account saying "alongside iCloud" while the folder is the
         // drive's is a half-done switch: not running either way.
         write_account(local.path(), &account(true)).unwrap();
@@ -1403,8 +1447,42 @@ mod tests {
         migration::set_shared_dir(local.path(), icloud.path()).unwrap();
         migration::set_sync_enabled(local.path(), true).unwrap();
         assert_eq!(drive_mode(local.path()), Some(DriveMode::AlongsideIcloud));
+        assert_eq!(sync_channels(local.path()), Some("both"));
+        fs::remove_file(account_path(local.path())).unwrap();
+        assert_eq!(sync_channels(local.path()), Some("icloud"));
+        write_account(local.path(), &account(true)).unwrap();
         migration::set_sync_enabled(local.path(), false).unwrap();
         assert_eq!(drive_mode(local.path()), None, "sync off");
+        assert_eq!(sync_channels(local.path()), None);
+    }
+
+    #[tokio::test]
+    async fn a_transfer_starting_during_a_reset_is_not_kept() {
+        let transfer = || {
+            let local = TempDir::new().unwrap();
+            let config = WebDavConfig::new("https://127.0.0.1:9/", "u", "p");
+            let account = config.account_key();
+            let transfer = Transfer::new(
+                WebDavStore::new(config).unwrap(),
+                TransferConfig {
+                    device_uuid: uuid::Uuid::new_v4(),
+                    data_dir: local.path().join("cloud-sync"),
+                    state_path: state_path(local.path()),
+                    account,
+                    download_books: false,
+                    upload_books: false,
+                    also_owned: None,
+                    relay: None,
+                    ai_notes: false,
+                },
+            );
+            runner::spawn(&tokio::runtime::Handle::current(), transfer, RunnerConfig::default(), None)
+        };
+        let state = RemoteSyncState::default();
+        assert!(!state.install(transfer(), || false));
+        assert!(state.take().is_none());
+        assert!(state.install(transfer(), || true));
+        state.take().unwrap().abort();
     }
 
     #[test]

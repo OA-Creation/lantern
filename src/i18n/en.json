@@ -2653,6 +2653,8 @@
   "settings.reset.itemAi": "Discussions and explanations",
   "settings.reset.itemSettings": "All settings and API keys",
   "settings.reset.syncNote": "iCloud sync is on: resetting turns sync off on this device first, and the copy in iCloud is not deleted. Turn sync back on later and your data downloads again.",
+  "settings.reset.syncNoteBoth": "iCloud sync and cloud drive sync are both on: resetting turns sync off on this device first, and the copies in iCloud and on your cloud drive are not deleted. Turn sync back on later and your data downloads again.",
+  "settings.reset.syncNoteDrive": "Cloud drive sync is on: resetting turns sync off on this device first, and the copy on your cloud drive is not deleted. Turn sync back on later and your data downloads again.",
   "settings.reset.backupHint": "Want to keep a copy of your books, notes and vocabulary first?",
   "settings.reset.backupLink": "Back up first",
   "settings.reset.cancel": "Cancel",
