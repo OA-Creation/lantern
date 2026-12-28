@@ -49,6 +49,11 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
     version; one removed from the drive is left here for the engine.
   - *Shared content* (covers, fonts, books, sources) is three-way: a change on one side is
     copied to the other; a change on both is settled for the remote copy.
+  - `ai-notes/<book>.<device>.json.gz` (`sync::ai_notes`; behind `ai_notes::ENABLED`, off) is
+    shared content too, but its owner rewrites it under one name. When the two copies may
+    differ, both are read and the one with the higher `rev` replaces the other, a broken one
+    giving way to a whole one (`Action::CompareAiNotes`). A download never replaces a file
+    that landed here meanwhile.
 - **"Missing" never means "delete".** Missing here → download; missing on the drive →
   upload (or, for content unchanged here since it was in step, nothing: the engine is about to
   remove it). The transfer never deletes a local file; the engine does, from tombstones.
@@ -57,7 +62,9 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
   device's files cannot be queued. More than 5 queued deletions, or more than 10 % of the
   files on the drive (once it holds 20), are held (`PassReport::held_deletions`) until
   `confirm_deletions`; only the deletions wait, the rest of the pass runs. Queued files are
-  never fetched back.
+  never fetched back. `ai-notes/` files count toward neither number, and wait with the rest
+  while deletions are held; the caller queues them only for a book with a record of its
+  deletion.
 - **"Remove device"** is the single exception to "another device's files are never deleted
   from here": `remove_peer_remote(device)`, called only by that settings command, never by a
   pass. It first brings that device's current log, snapshot and manifest down (refusing with
