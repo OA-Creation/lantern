@@ -839,6 +839,7 @@ pub fn run() {
             commands::shelf_auto_status::mark_shelf_auto_status_seen,
             commands::shelf_auto_status::retry_shelf_auto_status,
             commands::shelf_auto_status::chapters::prepare_book_chapters,
+            commands::shelf_auto_status::chapters::get_book_chapter_choice,
             commands::shelf_auto_status::pause_shelf_auto_status,
             commands::coverage::preview_vocab_profile_clear,
             commands::coverage::clear_vocab_profile,

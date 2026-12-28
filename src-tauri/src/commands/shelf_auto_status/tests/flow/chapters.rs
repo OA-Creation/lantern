@@ -31,7 +31,7 @@ async fn shelf() -> Shelf {
 
 impl Shelf {
     fn ask(&self, sections: &[i64]) -> bool {
-        chapters::ask(&self.db, BOOK, sections).unwrap()
+        chapters::ask(&self.db, BOOK, |_| Ok(sections.to_vec())).unwrap()
     }
 
     fn whole_book(&self) {
@@ -166,7 +166,7 @@ async fn nothing_is_noted_for_a_deleted_book_or_without_a_model() {
     assert!(chapters::read(&shelf.db.reader(), BOOK).unwrap().is_none());
     assert!(chapters::update(&shelf.db, BOOK, |_| ()).unwrap().is_none());
     assert_eq!(shelf.run().await, 0);
-    assert!(chapters::ask(&shelf.db, BOOK, &[0]).is_err());
+    assert!(chapters::ask(&shelf.db, BOOK, |_| Ok(vec![0])).is_err());
 }
 
 /// The two parts of a chapter that until now were only made for a whole book.
@@ -477,4 +477,42 @@ async fn a_refusal_does_not_end_the_order_for_chapters_that_deserve_another_try(
     };
     tokio::join!(waits.run(), free);
     assert_eq!(waits.ready(), [2]);
+}
+
+#[tokio::test]
+async fn the_menu_goes_on_after_what_is_ready_or_being_prepared() {
+    let shelf = shelf().await;
+    let choice = || chapters::choice(&shelf.db.reader(), BOOK).unwrap();
+    let next = || choice().next;
+    assert_eq!((choice().pages, choice().count, next()), (false, 4, Some(1)));
+    shelf.sql("UPDATE books SET current_cfi = 'epubcfi(/6/4!/4/2)'");
+    assert_eq!(next(), Some(2), "from the chapter being read");
+    let sections = |first, last| {
+        chapters::sections_of(&shelf.db.reader(), BOOK, first, last).unwrap()
+    };
+    assert_eq!((sections(2, 3), sections(4, 9), sections(0, 0)), (vec![1, 2], vec![3], vec![]));
+    assert!(shelf.ask(&sections(2, 3)));
+    assert_eq!(next(), Some(4));
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert_eq!(next(), Some(2), "a new order takes the place of a paused one");
+    shelf.change(|chapters| chapters.ready.extend([1, 2, 3]));
+    assert_eq!(next(), None);
+    shelf.change(|chapters| chapters.ready.clear());
+    shelf.whole_book();
+    assert_eq!(next(), None, "all of it is being prepared");
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert_eq!(next(), Some(2));
+    shelf.sql("DELETE FROM book_index_state");
+    assert_eq!((choice().count, next()), (0, None));
+
+    // A PDF read at a page that has no text: from there on, never back.
+    let shelf = self::shelf().await;
+    shelf.sql("UPDATE books SET format = 'pdf', render_format = 'pdf'");
+    shelf.sql("DELETE FROM book_chunks WHERE section_index = 1");
+    let at = |page: i64| {
+        shelf.sql(&format!("UPDATE books SET current_cfi = 'epubcfi(/6/{})'", page * 2));
+        let choice = chapters::choice(&shelf.db.reader(), BOOK).unwrap();
+        (choice.pages, choice.count, choice.next)
+    };
+    assert_eq!((at(2), at(9)), ((true, 4, Some(3)), (true, 4, None)));
 }

@@ -52,7 +52,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::sync::watch;
 
 use crate::ai::grounding::relations::collect;
-use crate::ai::grounding::{aliases, context, extract::SectionText, index, paid, summarize, vector};
+use crate::ai::grounding::{aliases, context, extract::SectionText, index, paid, spoiler, summarize, vector};
 use crate::ai::{pause, router};
 use crate::commands::ai::learner::LearnerSettings;
 use crate::commands::pregloss::{self, CallFailures, Filled, PreglossChunk};
