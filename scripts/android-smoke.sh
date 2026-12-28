@@ -17,7 +17,9 @@
 #                                          pronounce, settings / position / library
 #                                          surviving a kill and restart, a book
 #                                          shared again opening, not doubling
-#   4. speech    android-speech-check.sh   read aloud through the system engine
+#   4. restart   android-smoke-restart.sh  a book opened from another app while
+#                                          Android restarts the starting screen
+#   5. speech    android-speech-check.sh   read aloud through the system engine
 #
 # A step that needs an earlier one is skipped when that one failed. Writes a
 # table of the results to $GITHUB_STEP_SUMMARY when it is set, and exits
@@ -78,7 +80,7 @@ if [ -n "$ZONE" ]; then
   # The later steps run in the zone the emulator had, as they always have.
   bash scripts/android-smoke-zone.sh restore "$OUT"
 fi
-steps+=(import reading speech)
+steps+=(import reading restart speech)
 if [ $installed = 0 ]; then
   step import 10 bash scripts/android-import-check.sh "$BOOKS" "$OUT"
   imported=$?
@@ -90,6 +92,14 @@ if [ $imported = 0 ]; then
   step reading 30 node scripts/android-smoke-check.mjs "$OUT"
 else
   result[reading]="skipped (no imported book)"
+fi
+# Before speech: that step turns adb into root, which cannot grant a book's address.
+if [ $imported != 0 ]; then
+  result[restart]="skipped (no imported book)"
+elif alive; then
+  step restart 10 bash scripts/android-smoke-restart.sh "$OUT"
+else
+  result[restart]="skipped (the emulator is gone)"
 fi
 # Read aloud needs only the app; it reinstalls (keeping data) and starts it.
 if alive; then

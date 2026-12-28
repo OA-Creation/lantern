@@ -10,7 +10,6 @@ import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.activity.result.ActivityResult
-import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import app.tauri.Logger
 import app.tauri.annotation.ActivityCallback
@@ -29,7 +28,10 @@ import java.util.UUID
  * Books other apps opened in Lantern, queued per process. MainActivity offers
  * every fresh intent here (first launch, and a new activity in a process that
  * outlived its previous one); the plugin's `onNewIntent` covers the running
- * activity. The plugin drains it once Rust is listening.
+ * activity. The plugin drains it once Rust is listening, and keeps listening
+ * for the life of the process: Tauri creates the plugin once, with the first
+ * activity, and Rust registers once, so nothing would take over from it when
+ * Android recreates the activity.
  */
 object BookIntakeIntents {
   private val queue = mutableListOf<Intent>()
@@ -49,8 +51,7 @@ object BookIntakeIntents {
     notify?.invoke()
   }
 
-  internal fun drain(onOffer: () -> Unit): List<Intent> = synchronized(this) {
-    if (listener !== onOffer) return emptyList()
+  internal fun drain(): List<Intent> = synchronized(this) {
     val out = queue.toList()
     queue.clear()
     out
@@ -58,12 +59,6 @@ object BookIntakeIntents {
 
   internal fun listen(onOffer: () -> Unit) {
     synchronized(this) { listener = onOffer }
-  }
-
-  internal fun stopListening(onOffer: () -> Unit) {
-    synchronized(this) {
-      if (listener === onOffer) listener = null
-    }
   }
 }
 
@@ -92,7 +87,6 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
   private val lock = Any()
   private var handler: Channel? = null
   private val pending = mutableListOf<Uri>()
-  private val onOffer = ::takeOffered
 
   init {
     // Copies left by an earlier process that died mid-import. Nothing has been
@@ -224,29 +218,24 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
    * Rust calls this once at startup with a channel. Books opened before that
    * (the launch intent) and after it (`onNewIntent`) are copied and sent down
    * the channel; Rust imports them like a drop on the desktop window.
+   *
+   * [activity] may be destroyed by now (Android recreated it during startup).
+   * That is no reason to refuse: what this plugin does with it to receive a
+   * book needs only its application.
    */
   @Command
   fun setOpenHandler(invoke: Invoke) {
-    if (activity.isDestroyed) {
-      invoke.reject("Book intake activity was destroyed")
-      return
-    }
     val args = invoke.parseArgs(OpenHandlerArgs::class.java)
     synchronized(lock) { handler = args.handler }
     invoke.resolve()
-    BookIntakeIntents.listen(onOffer)
+    BookIntakeIntents.listen(::takeOffered)
     takeOffered()
     // Books that came through `onNewIntent` while there was no handler yet.
     deliverPending()
   }
 
-  override fun onDestroy(activity: AppCompatActivity) {
-    // Tauri broadcasts destruction to all registered plugins.
-    if (activity === this.activity) BookIntakeIntents.stopListening(onOffer)
-  }
-
   private fun takeOffered() {
-    val uris = BookIntakeIntents.drain(onOffer).flatMap { urisOf(it) }
+    val uris = BookIntakeIntents.drain().flatMap { urisOf(it) }
     offered(uris)
   }
 

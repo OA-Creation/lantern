@@ -6,86 +6,80 @@ import androidx.appcompat.app.AppCompatActivity
 import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
+import org.junit.After
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.after
 import org.mockito.Mockito.mock
-import org.mockito.Mockito.never
 import org.mockito.Mockito.timeout
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 
+/** Tauri creates one plugin per process, with the first activity, and Rust registers once. */
 class BookIntakePluginTest {
   @get:Rule val cache = TemporaryFolder()
 
-  private fun register(activity: AppCompatActivity): BookIntakePlugin {
-    `when`(activity.cacheDir).thenReturn(cache.root)
-    val args = OpenHandlerArgs().apply { handler = mock(Channel::class.java) }
-    val invoke = mock(Invoke::class.java)
-    `when`(invoke.parseArgs(OpenHandlerArgs::class.java)).thenReturn(args)
-    return BookIntakePlugin(activity).apply { setOpenHandler(invoke) }
-  }
+  /** The queue is the process's: leave no earlier test's plugin listening. */
+  @After fun detach() = BookIntakeIntents.listen {}
 
-  private fun openIntent() = mock(Intent::class.java).apply {
-    `when`(action).thenReturn(Intent.ACTION_VIEW)
-  }
+  private val activity = mock(AppCompatActivity::class.java)
+  private val channel = mock(Channel::class.java)
+  private val invoke = mock(Invoke::class.java)
 
-  @Test fun destroyedActivityLeavesNextOpenQueuedUntilReplacementRegisters() {
-    val old = mock(AppCompatActivity::class.java)
-    register(old).onDestroy(old)
-    val intent = openIntent()
-    BookIntakeIntents.offer(intent)
-    verify(intent, never()).data
-    val next = mock(AppCompatActivity::class.java)
-    register(next).onDestroy(next)
-    verify(intent).data
-  }
-
-  @Test fun bookOpenedBeforeRustListensIsDeliveredOnceItDoes() {
-    val activity = mock(AppCompatActivity::class.java)
+  private fun plugin(): BookIntakePlugin {
     `when`(activity.cacheDir).thenReturn(cache.root)
     `when`(activity.packageName).thenReturn("com.klaragraff.lantern")
-    val channel = mock(Channel::class.java)
-    val invoke = mock(Invoke::class.java)
     `when`(invoke.parseArgs(OpenHandlerArgs::class.java))
       .thenReturn(OpenHandlerArgs().apply { handler = channel })
+    return BookIntakePlugin(activity)
+  }
+
+  private fun openIntent(): Intent {
     val uri = mock(Uri::class.java)
     `when`(uri.scheme).thenReturn("content")
     `when`(uri.authority).thenReturn("media")
-    val intent = openIntent()
-    `when`(intent.data).thenReturn(uri)
+    return mock(Intent::class.java).apply {
+      `when`(action).thenReturn(Intent.ACTION_VIEW)
+      `when`(data).thenReturn(uri)
+    }
+  }
 
-    val plugin = BookIntakePlugin(activity)
+  private fun verifyDeliveredOnce(intent: Intent) {
+    verify(channel, timeout(5000)).send(any(JSObject::class.java) ?: JSObject())
+    // One book in it, read from its intent once.
+    verify(intent).data
+    // One delivery: no second copy follows from another delivery thread.
+    verify(channel, after(500).times(1)).send(any(JSObject::class.java) ?: JSObject())
+  }
+
+  @Test fun bookOpenedBeforeRustListensIsDeliveredOnceItDoes() {
+    val intent = openIntent()
+    val plugin = plugin()
     plugin.onNewIntent(intent)
     plugin.setOpenHandler(invoke)
+    verifyDeliveredOnce(intent)
+  }
 
-    verify(channel, timeout(5000)).send(any(JSObject::class.java) ?: JSObject())
+  @Test fun activityRecreatedBeforeRustListensLosesNoBook() {
+    val intent = openIntent()
+    val plugin = plugin()
+    BookIntakeIntents.offer(intent)
+    `when`(activity.isDestroyed).thenReturn(true)
     plugin.onDestroy(activity)
+    plugin.setOpenHandler(invoke)
+    verify(invoke).resolve()
+    verifyDeliveredOnce(intent)
   }
 
-  @Test fun lateDestructionCannotRemoveReplacementListener() {
-    val old = mock(AppCompatActivity::class.java)
-    val previous = register(old)
-    val next = mock(AppCompatActivity::class.java)
-    val current = register(next)
-    previous.onDestroy(old)
-    current.onDestroy(old)
+  @Test fun bookOfferedByARecreatedActivityIsDelivered() {
     val intent = openIntent()
+    val plugin = plugin()
+    plugin.setOpenHandler(invoke)
+    `when`(activity.isDestroyed).thenReturn(true)
+    plugin.onDestroy(activity)
     BookIntakeIntents.offer(intent)
-    current.onDestroy(next)
-    verify(intent).data
-  }
-
-  @Test fun lateStartupCommandCannotReattachDestroyedActivity() {
-    val old = mock(AppCompatActivity::class.java)
-    `when`(old.isDestroyed).thenReturn(true)
-    register(old)
-    val intent = openIntent()
-    BookIntakeIntents.offer(intent)
-    verify(intent, never()).data
-    val next = mock(AppCompatActivity::class.java)
-    register(next).onDestroy(next)
-    verify(intent).data
+    verifyDeliveredOnce(intent)
   }
 }

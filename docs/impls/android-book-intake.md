@@ -17,7 +17,10 @@ first.
     reopened from Recents, so a book is neither lost when a new activity starts
     in a live process nor imported twice after the process was killed. Those,
     and every `onNewIntent` with `VIEW` / `SEND` / `SEND_MULTIPLE`, are copied
-    and sent down the channel.
+    and sent down the channel. Tauri creates the plugin once per process, with
+    the first activity, and Rust registers once, so both outlive that activity:
+    Android may recreate it at any time, even before Rust registers, and
+    nothing would register again.
   - Only `content://` URIs, and never Lantern's own provider: a `file://` or
     own-FileProvider URI from another app would have Lantern read its own
     private files for that app.
@@ -61,3 +64,6 @@ not read a file: <exception>` and `handed to the importer`. `lantern.log`:
   imports Pride and Prejudice through the real system picker and The Great
   Gatsby through an `ACTION_VIEW` intent on a content URI, both public domain
   (`.github/actions/test-assets`), with screenshots.
+- Emulator (`android-smoke.yml`): `scripts/android-smoke-restart.sh` opens a
+  book five times while the font size keeps changing, which makes Android
+  restart the starting screen.
