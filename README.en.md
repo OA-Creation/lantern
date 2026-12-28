@@ -73,7 +73,7 @@ The profile is a page the AI reads before every answer: you write the top half, 
 | --- | --- |
 | **AI lookup and explanation** | Words, phrases and whole passages; translation and follow-up chat inside the book. Explanations in Chinese, bilingual or all English |
 | **Explained at your level** | Set a CEFR level, or convert from IELTS, TOEFL or CET scores; wording and length follow it |
-| **Pre-annotation** | Hard words and hard sentences in English books; English words woven into Chinese books. Done per chapter and cached on the device, so rereading costs nothing |
+| **Pre-annotation** | Hard words and hard sentences in English books; English words woven into Chinese books. Done per chapter and cached on the device, so rereading costs nothing; in versions after 4.4.1, with library sync on, hard words and sentences also reach your other devices |
 | **Citations back to the text** | Answers carry footnote markers that jump to the sentence, across books too. Full-book index; asking with a Chinese name still finds the English text |
 | **No spoilers** | Answers use only what you have read, unless you ask for the whole book |
 | **Vocabulary and review** | Looked-up words are saved; mastery updates as you read; review blanks the word in its original sentence, scheduled with FSRS |

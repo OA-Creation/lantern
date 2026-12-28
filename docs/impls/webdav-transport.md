@@ -49,7 +49,7 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
     version; one removed from the drive is left here for the engine.
   - *Shared content* (covers, fonts, books, sources) is three-way: a change on one side is
     copied to the other; a change on both is settled for the remote copy.
-  - `ai-notes/<book>.<device>.json.gz` (`sync::ai_notes`; switch `ai_notes::ENABLED`, off in the app) is
+  - `ai-notes/<book>.<device>.json.gz` (`sync::ai_notes`; switch `ai_notes::ENABLED`) is
     shared content too, but its owner rewrites it under one name. When the two copies may
     differ, both are read and the one with the higher `rev` replaces the other, a broken one
     giving way to a whole one (`Action::CompareAiNotes`). A download never replaces a file

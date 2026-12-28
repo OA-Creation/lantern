@@ -21,9 +21,9 @@ use super::merge::entity;
 use super::validation::validate_entity_id;
 use crate::error::AppResult;
 
-/// The one switch. Still off in the app, on in the tests. Off: the folder is neither made, read, written, listed on
+/// The one switch. Off: the folder is neither made, read, written, listed on
 /// a drive nor cleaned up; what is there stays as it is.
-pub const ENABLED: bool = cfg!(test);
+pub const ENABLED: bool = true;
 
 pub const DIR: &str = "ai-notes";
 const EXTENSION: &str = ".json.gz";

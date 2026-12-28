@@ -176,6 +176,7 @@ When sync is ENABLED, blobs move to the user-selected iCloud Drive folder:
 │   ├── {device-a-uuid}.jsonl
 │   └── {device-b-uuid}.jsonl
 │   └── {device-uuid}.snapshot.json      compacted state snapshot, beside its log
+├── ai-notes/                            word notes and sentence translations, one file per book and device
 └── manifest.jsonl                       peer metadata (name, platform, version)
 ```
 
