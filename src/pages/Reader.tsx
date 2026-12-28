@@ -119,7 +119,7 @@ import { enqueueByKey, highlightsQueueKey, wordMarksQueueKey } from "../utils/wr
 import { useBookAvailability } from "./reader/useBookAvailability";
 import { useCellularDownloadConsent } from "../hooks/useCellularDownloadConsent";
 import { usePageTurnInput } from "./reader/usePageTurnInput";
-import { useReaderInteractions } from "./reader/useReaderInteractions";
+import { useReaderInteractions, type TouchTap } from "./reader/useReaderInteractions";
 import { useSpeech } from "../hooks/useSpeech";
 import { READING_ACTIVITY_EVENT, useReadingSessionTracker } from "../hooks/useReadingSessionTracker";
 import { useReadingBehaviorTracking } from "./reader/useReadingBehaviorTracking";
@@ -1362,6 +1362,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   /** A panel word lookup just answered this gesture — see `lookupWordInPanel`. */
   const panelLookupSuppressUntilRef = useRef(0);
   const annotationClickDocumentRef = useRef<Document | null>(null);
+  const touchTapRef = useRef<TouchTap | null>(null);
   const {
     markState,
     contextMenuRequestRef,
@@ -2935,6 +2936,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     readerInteractionGenerationRef,
     forceClickSuppressedUntilRef,
     annotationClickDocumentRef,
+    touchTapRef,
     doubleClickQuickLookupRef,
     tripleClickQuickSelectRef,
     tripleClickScopeRef,
@@ -2992,6 +2994,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     readerInteractionGenerationRef,
     pendingWordClickRef,
     annotationClickDocumentRef,
+    touchTapRef,
     contextMenuRequestRef,
     zoomRef,
     fitPctRef,

@@ -10,9 +10,18 @@ import {
   buildHeadlessChromeArgs, findHeadlessChromium, spawnHeadlessChrome, stopHeadlessChrome,
 } from "./headless-chrome-helper.ts";
 
-/** At phone width, marks a word at the page's edge as saved, then as watched, and taps it. */
+/**
+ * Marks a word as watched, then as saved, and taps it each time. `?platform=ios`
+ * takes the iPad's tap path in a wide window, `&center` picks a word in the
+ * page's middle, where the word card waits for a second tap, and `&pin` keeps
+ * the right panel beside the page.
+ */
 async function tapMarkedWord() {
   const probe = window as any;
+  const asked = new URLSearchParams(location.search);
+  const center = asked.has("center");
+  if (asked.has("platform")) probe.__TAURI_INTERNALS__ ??= {};
+  if (asked.has("pin")) localStorage.setItem("reader-side-pins", JSON.stringify({ left: false, right: true }));
   let vocab: unknown[] = [];
   probe.__PERF_OVERRIDES__ = { list_vocab_words: () => vocab };
   const waitFor = async <T>(read: () => T, label: string) => {
@@ -37,7 +46,7 @@ async function tapMarkedWord() {
 
   const { doc, index } = view.renderer.getContents()[0];
   const frame = doc.defaultView.frameElement;
-  const edgeWord = () => {
+  const wordToTap = () => {
     const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       if (node.parentElement.closest("a,h1,h2,h3,ruby")) continue;
@@ -48,14 +57,16 @@ async function tapMarkedWord() {
         const box = range.getBoundingClientRect();
         const left = box.left + frame.getBoundingClientRect().left;
         const top = box.top + frame.getBoundingClientRect().top;
-        if (left > 0 && left + box.width < innerWidth / 4 && top > 100 && top < innerHeight - 150) {
+        const middle = (left + box.width / 2) / innerWidth;
+        const placed = center ? middle > 0.4 && middle < 0.6 : left > 0 && middle < 0.2;
+        if (placed && top > 100 && top < innerHeight - 150) {
           return { range, word: match[0] };
         }
       }
     }
     return null;
   };
-  const { range, word } = (await waitFor(edgeWord, "a word at the edge"))!;
+  const { range, word } = (await waitFor(wordToTap, "a word to tap"))!;
   const cfi = view.getCFI(index, range);
   const tapAs = async (list_status: string) => {
     vocab = [{
@@ -79,12 +90,22 @@ async function tapMarkedWord() {
   return { width: innerWidth, watched, closed, saved: await tapAs("confirmed") };
 }
 
-test("a saved word tapped at a phone page's edge opens its list alone", { timeout: 60000 }, async (t) => {
-  const userDataDir = await mkdtemp(join(tmpdir(), "lantern-saved-word-tap-"));
+const PHONE = "500,900";
+const IPAD = "1200,900";
+const CASES = [
+  { name: "a phone page's edge", window: PHONE, query: "" },
+  { name: "an iPad page's edge", window: IPAD, query: "?platform=ios" },
+  { name: "an iPad page's middle", window: IPAD, query: "?platform=ios&center" },
+  { name: "an iPad page's edge, panel pinned", window: IPAD, query: "?platform=ios&pin" },
+  { name: "an iPad page's middle, panel pinned", window: IPAD, query: "?platform=ios&pin&center" },
+];
+
+test("a saved word opens its list alone, a watched one its card", { timeout: 150000 }, async (t) => {
   const results = new EventEmitter();
+  const cacheDir = await mkdtemp(join(tmpdir(), "lantern-saved-word-tap-"));
   const server = await createServer({
     configFile: resolve("vite.config.harness.ts"),
-    cacheDir: join(userDataDir, "vite.noindex"),
+    cacheDir: join(cacheDir, "vite.noindex"),
     server: { host: "127.0.0.1", port: 0, watch: null },
     plugins: [{
       name: "saved-word-tap-probe",
@@ -104,15 +125,20 @@ test("a saved word tapped at a phone page's edge opens its list alone", { timeou
   });
   t.after(() => server.close());
   await server.listen();
-  const args = buildHeadlessChromeArgs(userDataDir, ["--window-size=500,900"]);
-  args[args.length - 1] = server.resolvedUrls!.local[0];
-  const chrome = spawnHeadlessChrome(findHeadlessChromium(), args);
-  t.after(() => stopHeadlessChrome({ chrome, userDataDir }));
-  chrome.once("error", (error) => results.emit("error", error));
-  const [result] = await once(results, "result", { signal: t.signal });
-  assert.equal(result.error, undefined);
-  assert.ok(result.width < 768, `the window is ${result.width} px wide`);
-  assert.deepEqual(result.watched, { card: true, list: false, marked: false });
-  assert.equal(result.closed, true);
-  assert.deepEqual(result.saved, { card: false, list: true, marked: true });
+  for (const { name, window: size, query } of CASES) {
+    await t.test(name, async (t) => {
+      const userDataDir = await mkdtemp(join(tmpdir(), "lantern-saved-word-tap-"));
+      const args = buildHeadlessChromeArgs(userDataDir, [`--window-size=${size}`]);
+      args[args.length - 1] = server.resolvedUrls!.local[0] + query;
+      const chrome = spawnHeadlessChrome(findHeadlessChromium(), args);
+      t.after(() => stopHeadlessChrome({ chrome, userDataDir }));
+      chrome.once("error", (error) => results.emit("error", error));
+      const [result] = await once(results, "result", { signal: t.signal });
+      assert.equal(result.error, undefined);
+      assert.equal(result.width < 768, size === PHONE, `the window is ${result.width} px wide`);
+      assert.deepEqual(result.watched, { card: true, list: false, marked: false });
+      assert.equal(result.closed, true);
+      assert.deepEqual(result.saved, { card: false, list: true, marked: true });
+    });
+  }
 });

@@ -239,6 +239,12 @@ interface InstallDocumentInteractionsOptions {
   interactionGeneration: number;
 }
 
+/** One tap on the phone's and iPad's path, shared with the marks' own handler. */
+export interface TouchTap {
+  /** A mark under the word answered instead; the word's card must not open. */
+  answered: boolean;
+}
+
 interface ReaderInteractionsOptions {
   supportsSelection: boolean;
   pendingSelectionMenuRef: MutableRefObject<number | null>;
@@ -246,6 +252,8 @@ interface ReaderInteractionsOptions {
   readerInteractionGenerationRef: MutableRefObject<number>;
   forceClickSuppressedUntilRef: MutableRefObject<number>;
   annotationClickDocumentRef: MutableRefObject<Document | null>;
+  /** The tap being handled, or null when it was a desktop click. */
+  touchTapRef: MutableRefObject<TouchTap | null>;
   doubleClickQuickLookupRef: MutableRefObject<boolean>;
   tripleClickQuickSelectRef: MutableRefObject<boolean>;
   tripleClickScopeRef: MutableRefObject<TripleClickScope>;
@@ -369,6 +377,7 @@ export function useReaderInteractions({
   readerInteractionGenerationRef,
   forceClickSuppressedUntilRef,
   annotationClickDocumentRef,
+  touchTapRef,
   doubleClickQuickLookupRef,
   tripleClickQuickSelectRef,
   tripleClickScopeRef,
@@ -1095,6 +1104,7 @@ export function useReaderInteractions({
     }, true);
 
     doc.addEventListener("click", (event: MouseEvent) => {
+      touchTapRef.current = null;
       if (annotationClickDocumentRef.current === doc) return;
       if (longPress.consumeClick(Date.now())) return;
       if (event.detail === 3 && tripleClickOwnsClick) {
@@ -1120,6 +1130,8 @@ export function useReaderInteractions({
       // across the entire width so tapping a word near either edge always
       // looks it up while tapping blank space turns the page.
       if (isMobileTouchReaderNow() || nativeReaderChrome) {
+        const tap: TouchTap = { answered: false };
+        touchTapRef.current = tap;
         const hostPoint = resolveHostPoint(event);
         const box = resolveReaderBox();
         const zone = hostPoint.hasFrame
@@ -1195,6 +1207,7 @@ export function useReaderInteractions({
           },
           canFireDeferredLookup: () => (
             readerInteractionGenerationRef.current === interactionGeneration
+            && !tap.answered
             && !chromeOpenRef.current
             && !transientOverlayOpenRef?.current
           ),
@@ -1462,6 +1475,7 @@ export function useReaderInteractions({
     });
   }, [
     annotationClickDocumentRef,
+    touchTapRef,
     cancelPendingSelectionMenu,
     cancelPendingWordClick,
     chromeOpenRef,

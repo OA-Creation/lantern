@@ -79,6 +79,7 @@ import { paceScreenPosition, type PacePosition } from "./reading-pace";
 import { fractionToProgressPercent, sanitizeProgressPercent } from "./progress-readout";
 import { readerOpenKey } from "./reader-open-key";
 import { restorableLocation } from "./restorable-location";
+import type { TouchTap } from "./useReaderInteractions";
 import { toReaderOpenError, type ReaderOpenError } from "./reader-open-error";
 import {
   markTypographyIndentExceptions,
@@ -87,7 +88,6 @@ import {
 } from "./reader-typography";
 import { isPhoneFormFactor, platform } from "../../services/platform";
 import type { SidePanel, TracesTab } from "./side-panel";
-import { isMobileTouchReaderNow } from "./tap-zones";
 
 /**
  * Mobile reader page-turn engine selector.
@@ -517,6 +517,7 @@ interface UseFoliateViewOptions {
   readerInteractionGenerationRef: MutableRefObject<number>;
   pendingWordClickRef: MutableRefObject<number | null>;
   annotationClickDocumentRef: MutableRefObject<Document | null>;
+  touchTapRef: MutableRefObject<TouchTap | null>;
   contextMenuRequestRef: MutableRefObject<number>;
   zoomRef: MutableRefObject<number | "fit">;
   fitPctRef: MutableRefObject<number>;
@@ -682,6 +683,7 @@ export function useFoliateView({
   readerInteractionGenerationRef,
   pendingWordClickRef,
   annotationClickDocumentRef,
+  touchTapRef,
   contextMenuRequestRef,
   zoomRef,
   fitPctRef,
@@ -1308,9 +1310,12 @@ export function useFoliateView({
         const marker = autoMarkersRef.current.get(value);
         if (marker?.kind === "vocab" && !marker.tapsThrough) {
           if (!annotationClickShouldNavigate(ownerDocument?.getSelection() ?? null)) return;
-          // On a phone the tap reached the word first, and near a page edge its
-          // card opens at once: the list is this word's answer, so only it stays.
-          if (isMobileTouchReaderNow()) setContextMenu(null);
+          // A touch reached the word first and opened its card, or is about to:
+          // the list is this word's answer, so only it stays.
+          if (touchTapRef.current) {
+            touchTapRef.current.answered = true;
+            setContextMenu(null);
+          }
           setActiveVocabCfi(marker.sourceLocation ?? value);
           setTracesTab("vocab");
           setSidePanel("traces");
