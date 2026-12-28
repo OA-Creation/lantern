@@ -194,6 +194,8 @@ pub struct ReplayEngine {
     /// Phase C so a `sync_disable` doesn't have to wait for a long replay
     /// to finish.
     cancelled: std::sync::atomic::AtomicBool,
+    /// A pass ran since the `ai-notes/` files were last read.
+    pub(super) ai_notes_due: std::sync::atomic::AtomicBool,
     /// Ids of imported fonts whose bytes were on disk as of the last tick.
     /// Font availability is derived, non-durable state — a fact about this
     /// device's disk right now, recomputable in a millisecond — so it lives
@@ -230,6 +232,7 @@ impl ReplayEngine {
             own_log,
             app_handle: None,
             cancelled: std::sync::atomic::AtomicBool::new(false),
+            ai_notes_due: std::sync::atomic::AtomicBool::new(false),
             available_fonts: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             detach_scan_waiting: std::sync::atomic::AtomicI64::new(0),
             detach_proofs: std::sync::Mutex::new(Vec::new()),
@@ -273,6 +276,26 @@ impl ReplayEngine {
     pub fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A file this device writes changed outside the event log: the drive, if
+    /// there is one, has something to fetch.
+    pub(super) fn ai_notes_written(&self) {
+        use tauri::Manager;
+        if let Some(remote) = self
+            .app_handle
+            .as_ref()
+            .and_then(|handle| handle.try_state::<crate::commands::remote_sync::RemoteSyncState>())
+        {
+            remote.local_changed();
+        }
+    }
+
+    /// Files of deleted books left the folder: the drive drops them too.
+    pub(super) fn ai_notes_removed(&self, removed: Vec<String>) {
+        if let Some(handle) = &self.app_handle {
+            crate::commands::remote_sync::queue_deleted_notes(handle, removed);
+        }
     }
 
     fn is_cancelled(&self) -> bool {
@@ -488,6 +511,9 @@ impl ReplayEngine {
                 let _ = handle.emit("sync-covers-ingested", covers_ingested);
             }
         }
+
+        // Read on their own thread, which this pass does not wait for.
+        self.ai_notes_due.store(true, std::sync::atomic::Ordering::SeqCst);
 
         let assets_updated = reconcile_book_assets(&self.shared_dir, db);
         if assets_updated > 0 {

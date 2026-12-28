@@ -397,6 +397,15 @@ pub fn queue_deleted_blobs<R: tauri::Runtime>(app: &AppHandle<R>, rels: Vec<Stri
     queue_remote_deletes(app, rels);
 }
 
+/// The same for notes files the sync folder lost on their own. A relay finds
+/// out by itself (`removed_here`), together with the book's files, so that the
+/// brake counts them in one go.
+pub fn queue_deleted_notes<R: tauri::Runtime>(app: &AppHandle<R>, rels: Vec<String>) {
+    if drive_mode(&app.state::<LocalDir>().0) == Some(DriveMode::Alone) {
+        queue_remote_deletes(app, rels);
+    }
+}
+
 fn queue_remote_deletes<R: tauri::Runtime>(app: &AppHandle<R>, rels: Vec<String>) {
     if rels.is_empty() {
         return;

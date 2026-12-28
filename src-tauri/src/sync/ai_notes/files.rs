@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use super::{pack, parse_path, path_of, unpack, DIR, MAX_AI_NOTES_BYTES, MAX_REV, MAX_UNPACKED_BYTES};
+use super::{book_deleted, pack, parse_path, path_of, unpack, DIR, MAX_AI_NOTES_BYTES, MAX_REV, MAX_UNPACKED_BYTES};
 use crate::ai::grounding::source::is_readable_format;
 use crate::commands::pregloss::{self, parse_level, PreglossItem};
 use crate::commands::sentence_gloss::{self, SentenceItem};
@@ -23,8 +23,8 @@ use crate::icloud::{self, FileAvailability};
 const FORMAT: i64 = 1;
 
 /// How long our own file is left as it is after we wrote it, when a copy that
-/// lacks some of our rows took its place. Whatever keeps putting an old copy
-/// back then costs one upload an hour at most, not one a minute.
+/// lacks some of our rows took its place, or none. Whatever keeps doing that
+/// costs one upload an hour at most, not one a minute.
 const REPAIR_EVERY_MS: i64 = 60 * 60 * 1000;
 
 #[derive(Serialize, Deserialize)]
@@ -207,10 +207,11 @@ fn locked(db: &Db) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
 /// this library, and returns the books that gained rows. A row that is here
 /// already stays as it is. `own` is this device: rows from its own file (the
 /// library is a restored backup, say) are its own again.
-pub fn read_in(shared_dir: &Path, db: &Db, own: Uuid) -> AppResult<Vec<String>> {
-    let Ok(entries) = fs::read_dir(shared_dir.join(DIR)) else {
+pub fn read_in(shared_dir: &Path, db: &Db, own: Uuid, stop: &dyn Fn() -> bool) -> AppResult<Vec<String>> {
+    let mut names = names_in(&shared_dir.join(DIR));
+    if names.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let (books, seen) = {
         let conn = db.reader();
         let mut statement = conn.prepare("SELECT id FROM books")?;
@@ -219,14 +220,14 @@ pub fn read_in(shared_dir: &Path, db: &Db, own: Uuid) -> AppResult<Vec<String>> 
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         (books, rows.collect::<Result<HashMap<String, String>, _>>()?)
     };
-    let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     // Our own first: a row that a peer has too is still ours.
     names.sort_by_key(|name| !name.contains(&own.to_string()));
     let mut gained = Vec::new();
     for name in names {
-        // An evicted file is listed as `.<name>.icloud`.
-        let name = name.strip_prefix('.').and_then(|n| n.strip_suffix(".icloud")).unwrap_or(&name);
-        let rel = format!("{DIR}/{name}");
+        if stop() {
+            break;
+        }
+        let rel = format!("{DIR}/{}", listed_name(&name));
         let Some((book, device)) = parse_path(&rel) else {
             continue;
         };
@@ -234,6 +235,8 @@ pub fn read_in(shared_dir: &Path, db: &Db, own: Uuid) -> AppResult<Vec<String>> 
         if !books.contains(book) {
             continue;
         }
+        // One permit a file, so that iOS can suspend the app in between.
+        let _permit = crate::lifecycle::gate().permit();
         let path = shared_dir.join(&rel);
         let now = stamp(&path);
         if (now.is_some() && now.as_ref() == seen.get(&rel)) || !on_this_device(&path) {
@@ -282,11 +285,83 @@ pub fn read_in(shared_dir: &Path, db: &Db, own: Uuid) -> AppResult<Vec<String>> 
     Ok(gained)
 }
 
+/// How long the notes of a deleted book wait for the book's own files.
+const WAIT_FOR_BOOK_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Removes every device's files for books the reader deleted (a record of the
+/// deletion, and no such book) and returns their paths. Each device does it
+/// when a deletion reaches it, so a file written meanwhile does not stay.
+///
+/// `deleting` names the one book this device deletes right now. Without it the
+/// notes of a book wait while files of the book itself are still in the folder: the
+/// device that deleted it may be asking the reader about that very deletion.
+/// Not for ever, as an old cover can stay behind.
+pub fn remove_deleted(shared_dir: &Path, db: &Db, deleting: Option<&str>, stop: &dyn Fn() -> bool) -> Vec<String> {
+    let mut removed = Vec::new();
+    for name in names_in(&shared_dir.join(DIR)) {
+        if stop() {
+            break;
+        }
+        let name_here = listed_name(&name);
+        // What a crash left between writing a file and putting it in place.
+        let half = name_here.strip_suffix(".tmp").map(|stem| format!("{DIR}/{stem}.gz"));
+        let rel = format!("{DIR}/{name_here}");
+        let Some((book, _)) = parse_path(half.as_deref().unwrap_or(&rel)) else {
+            continue;
+        };
+        let _permit = crate::lifecycle::gate().permit();
+        let gone = book_deleted(&db.reader(), book).unwrap_or_else(|error| {
+            log::warn!("sync: could not tell whether a book was deleted: {error}");
+            false
+        });
+        // Another book's notes are left to the thread, which knows when.
+        if !gone || deleting.map_or_else(|| book_files_remain(shared_dir, db, book), |id| id != book) {
+            continue;
+        }
+        match fs::remove_file(shared_dir.join(DIR).join(&name)) {
+            // Somebody else removed it first: the drive's copy still has to go.
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("sync: the notes of a deleted book stay for now: {error}");
+            }
+            _ if half.is_none() => removed.push(rel),
+            _ => {}
+        }
+    }
+    removed
+}
+
+fn book_files_remain(shared_dir: &Path, db: &Db, book: &str) -> bool {
+    let recent = "SELECT EXISTS(SELECT 1 FROM _tombstones WHERE entity = 'book' AND id = ?1 AND ts > ?2)";
+    let since = crate::time::now_ms() - WAIT_FOR_BOOK_MS;
+    let recent = db.reader().query_row(recent, params![book, since], |row| row.get(0));
+    // The names of all of them carry at least the start of the id
+    // (`commands::books::import::book_filename`).
+    let id = book.get(..8).unwrap_or(book);
+    let has = |dir: &&str| match fs::read_dir(shared_dir.join(dir)) {
+        Ok(entries) => entries.flatten().any(|entry| entry.file_name().to_string_lossy().contains(id)),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    recent.unwrap_or(true) && ["books", "sources", "covers"].iter().any(has)
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
+}
+
+/// An evicted file is listed as `.<name>.icloud`.
+fn listed_name(name: &str) -> &str {
+    name.strip_prefix('.').and_then(|n| n.strip_suffix(".icloud")).unwrap_or(name)
+}
+
 /// Writes this device's file for one book if rows made here are missing from
 /// it, and says whether it did. The file keeps every usable row it had, so two
 /// histories of one device (a restored backup) end in one file instead of
 /// replacing each other's for ever.
-pub fn publish(shared_dir: &Path, db: &Db, own: Uuid, book: &str, now_ms: i64) -> AppResult<bool> {
+///
+/// `first` is the first look at this folder, which may be a new one: a file
+/// that is missing is written at once. Later it waits like one replaced.
+pub fn publish(shared_dir: &Path, db: &Db, own: Uuid, book: &str, now_ms: i64, first: bool) -> AppResult<bool> {
     let state = db
         .reader()
         .query_row(
@@ -323,7 +398,7 @@ pub fn publish(shared_dir: &Path, db: &Db, own: Uuid, book: &str, now_ms: i64) -
     }
     // A time still to come was written by a clock since set right.
     let lately = (written..written.saturating_add(REPAIR_EVERY_MS)).contains(&now_ms);
-    if !news && there && lately {
+    if !news && lately && (there || !first) {
         return Ok(false);
     }
     let mut before = None;
@@ -412,8 +487,9 @@ pub fn publish(shared_dir: &Path, db: &Db, own: Uuid, book: &str, now_ms: i64) -
 /// Replaces the file while iCloud holds still, if `same` finds it as it was
 /// read: waiting for iCloud can bring in another copy. Returns the new stamp.
 fn replace_if(path: &Path, bytes: &[u8], same: impl Fn(&Path) -> bool) -> AppResult<Option<String>> {
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
+    // Not the folder above: the sync folder may have gone away meanwhile.
+    if let Some(folder) = path.parent().filter(|folder| !folder.exists()) {
+        fs::create_dir(folder)?;
     }
     let mut done = None;
     icloud::coordinated_write(path, true, |target| {

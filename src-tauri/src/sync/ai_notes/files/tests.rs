@@ -42,7 +42,7 @@ impl Device {
     }
 
     fn read_in(&self) -> Vec<String> {
-        read_in(self.dir.path(), &self.db, self.id).unwrap()
+        read_in(self.dir.path(), &self.db, self.id, &|| false).unwrap()
     }
 
     /// Hash and origin of every word row, then of every sentence row.
