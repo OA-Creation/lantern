@@ -19,7 +19,7 @@
  * which fails closed.
  */
 
-import { arch as osArch, platform as osPlatform } from "@tauri-apps/plugin-os";
+import { arch as osArch, platform as osPlatform, version as osVersion } from "@tauri-apps/plugin-os";
 
 export type PlatformId = "macos" | "windows" | "linux" | "ios" | "android" | "unknown";
 
@@ -427,5 +427,15 @@ export function platformLabel(): string {
     return `${os} · ${osArch()}`;
   } catch {
     return os;
+  }
+}
+
+/** "macOS 26.1 · aarch64": what a feedback report says about the device. */
+export function platformVersionLabel(): string {
+  const label = platformLabel();
+  try {
+    return label.replace(" · ", ` ${osVersion()} · `);
+  } catch {
+    return label;
   }
 }

@@ -19,6 +19,7 @@ import PassiveVocabPreview, { type PassiveVocabPreviewState } from "./settings/P
 import LibrarySettings from "./settings/LibrarySettings";
 import McpSettings from "./settings/McpSettings";
 import AboutSettings from "./settings/AboutSettings";
+import FeedbackSettings from "./settings/FeedbackSettings";
 import Toast from "./ui/Toast";
 import ErrorBoundary from "./ErrorBoundary";
 import { LANGUAGE_OPTIONS } from "./settings/languageOptions";
@@ -1732,7 +1733,7 @@ export default function SettingsModal({
   const renderSection = (section: SettingsSection, view: SettingsView | undefined, isActive: boolean): ReactNode => {
     // Until the stored settings are read, a row could only show a default as if
     // it were the reader's choice, and −/+ would step from it and save.
-    if (!loaded && section !== "advanced" && section !== "about") {
+    if (!loaded && section !== "advanced" && section !== "feedback" && section !== "about") {
       return failed ? <SettingsLoadFailed busy={loading} onRetry={() => void refresh()} /> : null;
     }
     switch (section) {
@@ -1768,6 +1769,7 @@ export default function SettingsModal({
       );
       case "library": return <LibrarySettings {...settingsProps} />;
       case "mcp": return <McpSettings {...settingsProps} />;
+      case "feedback": return <FeedbackSettings />;
       case "about": return <AboutSettings />;
       case "advanced": return advancedHome ? paneList(advancedHome, isActive) : advancedList;
     }
