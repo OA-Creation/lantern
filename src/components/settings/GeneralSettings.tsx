@@ -74,7 +74,7 @@ export default function GeneralSettings({ settings, loading, save, showSavedToas
   const hapticsEnabled = hapticsEnabledFrom(settings[HAPTIC_FEEDBACK_SETTING_KEY]);
 
   const [resetStep, setResetStep] = useState<ResetStep>("closed");
-  const [resetSummary, setResetSummary] = useState<ResetDataSummary>({ bookCount: 0, sync: null });
+  const [resetSummary, setResetSummary] = useState<ResetDataSummary>({ bookCount: 0, sync: null, unsent: null });
   const [resetError, setResetError] = useState<string | null>(null);
   const closeReset = useCallback(() => {
     setResetStep("closed");

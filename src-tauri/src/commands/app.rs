@@ -6,6 +6,7 @@ use crate::commands::sync::{stop_for_reset, SyncState};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::platform::paths::resolve_log_dir;
+use crate::sync::device::DeviceIdentity;
 use crate::sync::writer::SyncWriter;
 use crate::{reset, LocalDir};
 
@@ -99,12 +100,16 @@ pub struct ResetDataSummary {
     pub book_count: i64,
     /// See [`remote_sync::sync_channels`].
     pub sync: Option<&'static str>,
+    /// What has not reached the drive and would be lost.
+    pub unsent: Option<remote_sync::Unsent>,
 }
 
 /// What the first 重置全部数据 step lists: how many books go, and whether
-/// to explain that sync is switched off first and which copy stays.
-#[tauri::command]
+/// to explain that sync is switched off first, which copy stays, and what
+/// is not in it yet. `async` keeps the file checks off the main thread.
+#[tauri::command(async)]
 pub fn reset_data_summary(
+    device: State<'_, DeviceIdentity>,
     db: State<'_, Db>,
     local: State<'_, LocalDir>,
 ) -> AppResult<ResetDataSummary> {
@@ -114,6 +119,7 @@ pub fn reset_data_summary(
     Ok(ResetDataSummary {
         book_count,
         sync: remote_sync::sync_channels(&local.0),
+        unsent: remote_sync::unsent_before_reset(&local.0, &device.device_uuid, &db),
     })
 }
 

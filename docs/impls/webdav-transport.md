@@ -23,6 +23,7 @@ transport never parses a log or snapshot; it moves bytes and checks sizes.
 | `paths.rs` | Which files travel, who owns each (this device, another device, shared content), and the largest copy fetched (the engine's own read caps for logs and snapshots). Everything else, including names that fail the engine's path rules, is ignored both ways. |
 | `state.rs` | The last-synced record (remote fingerprint, local size and mtime per file) in the local app folder. Reset when the account or folder changes. |
 | `transfer.rs` | One pass: three-way comparison against the record, then uploads, downloads and deletions in a fixed order. |
+| `waiting.rs` | What has not gone up yet, from the record and the folder, for the reset dialog. |
 | `runner.rs` | When passes run, and backoff after failures. |
 | `testing.rs`, `tests.rs` | An in-process WebDAV server with fault switches, and the integration tests. |
 
@@ -126,6 +127,8 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
   holds the handle, so a transfer starting meanwhile is not kept. The next launch deletes
   the record file and `cloud-sync` with the rest of the local data (`reset.rs`); the drive
   keeps its copy, since a file missing here is never deleted there.
+  Its dialog first says what has not gone up (`waiting.rs`: the folder against the transfer
+  record, no network), and says so when that cannot be told.
 - `own_conflict` and permanent failures must be visible, with "use this device's copy"
   (`take_over_own_files`) and "try again" (`retry_failed`); otherwise sync stops silently.
 - Deleting a book: the engine removes the local files and queues them with

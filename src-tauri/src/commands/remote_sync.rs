@@ -23,6 +23,7 @@
 //!   [`PASSWORD_KEY`]; never in `lantern.db`, the sync folder or a log;
 //! - the transfer record: `<local>/remote-sync-state.json`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,7 @@ use crate::sync::remote::relay;
 use crate::sync::remote::runner::{self, RemoteStatus, RemoteSyncHandle, RunnerConfig};
 use crate::sync::remote::store::{Expect, RemoteError, RemoteStore};
 use crate::sync::remote::transfer::{PassReport, RelayConfig, Transfer, TransferConfig};
+use crate::sync::remote::waiting;
 use crate::sync::remote::webdav::{WebDavConfig, WebDavStore};
 use crate::sync::transfer;
 use crate::sync::writer::SyncWriter;
@@ -246,6 +248,92 @@ async fn check_account(config: WebDavConfig) -> AppResult<()> {
     Ok(())
 }
 
+fn transfer_config(
+    local_dir: &Path,
+    account: &RemoteAccount,
+    device_uuid: Uuid,
+    mode: DriveMode,
+    data_dir: PathBuf,
+    upload_books: bool,
+) -> TransferConfig {
+    TransferConfig {
+        device_uuid,
+        data_dir,
+        state_path: state_path(local_dir),
+        account: webdav_config(account, "", &device_uuid.to_string()).account_key(),
+        // A phone keeps books on the drive until one is opened
+        // ([`fetch_book_for_reader`]); a desktop brings every book down. A
+        // relay brings them all down too: the other side needs them.
+        download_books: !(on_phone() && mode == DriveMode::Alone),
+        // Wiring convention (package 10): no book uploads on a metered
+        // connection unless the reader allowed it. Kept current by
+        // [`apply_network`].
+        upload_books,
+        // Wiring convention (package 12): an export imported here is
+        // published as `logs/<derived id>.snapshot.json`, written only by
+        // this device, so it goes up like this device's own files. Read
+        // each time: an import made while the transfer runs counts at once.
+        also_owned: Some(transfer::imports_owned_by(local_dir)),
+        relay: (mode == DriveMode::AlongsideIcloud).then(|| RelayConfig {
+            name: crate::sync::peers::device_name(),
+            platform: crate::sync::peers::current_platform().to_string(),
+        }),
+        ai_notes: ai_notes::ENABLED,
+    }
+}
+
+/// What a reset would delete for good, for its dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Unsent {
+    /// Whether it could be told. When not, the rest says nothing.
+    pub known: bool,
+    pub books: usize,
+    /// Anything besides books: notes, words, progress, covers, fonts.
+    pub changes: bool,
+}
+
+/// What has not reached the drive, on a device that syncs through it alone;
+/// `None` on any other. As of the last pass: what happened on the drive since
+/// is not known here.
+pub(crate) fn unsent_before_reset(local_dir: &Path, device: &str, db: &Db) -> Option<Unsent> {
+    if sync_channels(local_dir) != Some(migration::METHOD_WEBDAV) {
+        return None;
+    }
+    Some(try_unsent(local_dir, device, db).unwrap_or_else(|e| {
+        log::warn!("reset: cannot tell what is waiting for the drive: {e}");
+        Unsent { known: false, books: 0, changes: false }
+    }))
+}
+
+fn try_unsent(local_dir: &Path, device: &str, db: &Db) -> AppResult<Unsent> {
+    let account = read_account(local_dir).ok_or_else(|| AppError::Other("no account".into()))?;
+    let device_uuid = Uuid::parse_str(device).map_err(|e| AppError::Other(e.to_string()))?;
+    let data_dir = migration::webdav_data_dir(local_dir);
+    let config = transfer_config(local_dir, &account, device_uuid, DriveMode::Alone, data_dir, true);
+    // Before the folder: an event goes into the log first and leaves this
+    // table after, so it is seen in one or the other.
+    let unpublished: bool =
+        db.reader().query_row("SELECT EXISTS(SELECT 1 FROM _pending_publish)", [], |row| row.get(0))?;
+    let waiting = waiting::waiting(&config, local_dir)?;
+    // By book: its files (source, converted copy, OCR copies) count once,
+    // and files of deleted books do not count.
+    let books: BTreeSet<String> = db
+        .reader()
+        .prepare(
+            "SELECT id, file_path FROM books
+             UNION ALL SELECT id, source_file_path FROM books WHERE source_file_path IS NOT NULL
+             UNION ALL SELECT book_id, relative_path FROM book_assets",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<(String, String)>, _>>()?
+        .into_iter()
+        .filter(|(_, rel)| waiting.book_files.contains(rel))
+        .map(|(book, _)| book)
+        .collect();
+    let (books, changes) = (books.len(), waiting.changes || unpublished);
+    Ok(Unsent { known: books > 0 || changes || !waiting.in_doubt, books, changes })
+}
+
 /// Start the transfer for the recorded account. Called after sign-in and at
 /// launch once the engine is up. Does nothing when no account or password is
 /// stored. `take_over`: the device just switched channel, so its own files
@@ -267,30 +355,7 @@ pub fn start(app: &AppHandle, take_over: bool) -> AppResult<()> {
     };
     let store = WebDavStore::new(webdav_config(&account, &password, &device)).map_err(|e| error_code(&e))?;
     let device_uuid = Uuid::parse_str(&device).map_err(|e| AppError::Other(e.to_string()))?;
-    let config = TransferConfig {
-        device_uuid,
-        data_dir,
-        state_path: state_path(&local_dir),
-        account: webdav_config(&account, "", &device).account_key(),
-        // A phone keeps books on the drive until one is opened
-        // ([`fetch_book_for_reader`]); a desktop brings every book down. A
-        // relay brings them all down too: the other side needs them.
-        download_books: !(on_phone() && mode == DriveMode::Alone),
-        // Wiring convention (package 10): no book uploads on a metered
-        // connection unless the reader allowed it. Kept current by
-        // [`apply_network`].
-        upload_books: upload_books_now(app),
-        // Wiring convention (package 12): an export imported here is
-        // published as `logs/<derived id>.snapshot.json`, written only by
-        // this device, so it goes up like this device's own files. Read
-        // each time: an import made while the transfer runs counts at once.
-        also_owned: Some(transfer::imports_owned_by(&local_dir)),
-        relay: (mode == DriveMode::AlongsideIcloud).then(|| RelayConfig {
-            name: crate::sync::peers::device_name(),
-            platform: crate::sync::peers::current_platform().to_string(),
-        }),
-        ai_notes: ai_notes::ENABLED,
-    };
+    let config = transfer_config(&local_dir, &account, device_uuid, mode, data_dir, upload_books_now(app));
     let mut transfer = Transfer::new(store, config);
     if take_over {
         transfer.take_over_on_first_pass();
@@ -1454,6 +1519,174 @@ mod tests {
         migration::set_sync_enabled(local.path(), false).unwrap();
         assert_eq!(drive_mode(local.path()), None, "sync off");
         assert_eq!(sync_channels(local.path()), None);
+    }
+
+    /// A device on the drive alone, with an empty transfer record.
+    fn drive_device() -> (TempDir, Db, String) {
+        let local = TempDir::new().unwrap();
+        let db = drive_db(local.path());
+        let account = RemoteAccount {
+            provider: PROVIDER_NUTSTORE.into(),
+            server_url: NUTSTORE_URL.into(),
+            username: "u".into(),
+            move_overwrite_refused: false,
+            alongside_icloud: false,
+        };
+        write_account(local.path(), &account).unwrap();
+        migration::set_sync_enabled(local.path(), true).unwrap();
+        (local, db, uuid::Uuid::new_v4().to_string())
+    }
+
+    fn put(local: &Path, rel: &str) {
+        let path = migration::webdav_data_dir(local).join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"x").unwrap();
+    }
+
+    /// Record these files as in step with the drive.
+    fn sent(local: &Path, rels: &[&str]) {
+        use crate::sync::remote::state::{LocalStamp, StateFile, Synced};
+        let account = webdav_config(&read_account(local).unwrap(), "", "d").account_key();
+        let mut file = StateFile::load(&state_path(local), &account);
+        for rel in rels {
+            let stamp = LocalStamp::of(&migration::webdav_data_dir(local).join(rel)).unwrap();
+            file.state.synced.insert(rel.to_string(), Synced { remote: "r".into(), local: stamp, sent_sha256: None });
+        }
+        file.save().unwrap();
+    }
+
+    #[test]
+    fn a_reset_is_told_which_books_and_changes_are_not_on_the_drive() {
+        let (local, db, device) = drive_device();
+        let ask = || unsent_before_reset(local.path(), &device, &db);
+        let answer = |books, changes| Some(Unsent { known: true, books, changes });
+        let log = format!("logs/{device}.jsonl");
+        assert_eq!(ask(), answer(0, false));
+
+        insert_book(&db, "a", "books/a_11111111.epub", None);
+        insert_book(&db, "b", "books/b_22222222.epub", None);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET source_file_path = 'sources/b_22222222.mobi' WHERE id = 'b'", [])
+            .unwrap();
+        // The last one's book was deleted; the peer's log is the peer's.
+        let peer = format!("logs/{}.jsonl", uuid::Uuid::new_v4());
+        for rel in [
+            "books/a_11111111.epub",
+            "books/b_22222222.epub",
+            "sources/b_22222222.mobi",
+            "books/gone_33333333.epub",
+            peer.as_str(),
+        ] {
+            put(local.path(), rel);
+        }
+        assert_eq!(ask(), answer(2, false));
+        sent(local.path(), &["books/a_11111111.epub", "books/b_22222222.epub"]);
+        assert_eq!(ask(), answer(1, false), "b's source is still waiting");
+        sent(local.path(), &["sources/b_22222222.mobi"]);
+        assert_eq!(ask(), answer(0, false));
+
+        put(local.path(), &log);
+        assert_eq!(ask(), answer(0, true));
+        sent(local.path(), &[&log]);
+        assert_eq!(ask(), answer(0, false));
+        fs::write(migration::webdav_data_dir(local.path()).join(&log), b"xy").unwrap();
+        assert_eq!(ask(), answer(0, true), "the log grew since");
+        sent(local.path(), &[&log]);
+
+        // A scanned book's OCR copy is the book's, not a change.
+        let ocr = crate::commands::ocr::assets::expected_relative_path("a", "o");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_assets (id, book_id, relative_path, content_sha256, byte_size, source_sha256,
+                     pipeline, language_profile, page_count, created_at, updated_at, updated_by_device)
+                 VALUES ('o', 'a', ?1, 'h', 1, 's', 'ocrmypdf', 'eng', 1, 1, 1, 'd')",
+                [&ocr],
+            )
+            .unwrap();
+        put(local.path(), &ocr);
+        assert_eq!(ask(), answer(1, false));
+        sent(local.path(), &[&ocr]);
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO _pending_publish (id, ts, body_json, created_at) VALUES ('e', 1, '{}', 1)", [])
+            .unwrap();
+        assert_eq!(ask(), answer(0, true), "written, not in the log yet");
+    }
+
+    #[test]
+    fn an_unfinished_look_at_the_drive_is_not_called_sent() {
+        use crate::sync::remote::state::StateFile;
+        let (local, db, device) = drive_device();
+        let account = webdav_config(&read_account(local.path()).unwrap(), "", "d").account_key();
+        let mut file = StateFile::load(&state_path(local.path()), &account);
+        file.state.in_doubt = true;
+        file.save().unwrap();
+        // A deleted book's file does not turn it into an answer.
+        put(local.path(), "books/gone_33333333.epub");
+        assert!(!unsent_before_reset(local.path(), &device, &db).unwrap().known);
+        // Something certain does.
+        put(local.path(), &format!("logs/{device}.jsonl"));
+        assert_eq!(
+            unsent_before_reset(local.path(), &device, &db),
+            Some(Unsent { known: true, books: 0, changes: true })
+        );
+    }
+
+    #[test]
+    fn a_book_sync_never_moved_counts_as_waiting() {
+        let (local, db, device) = drive_device();
+        insert_book(&db, "a", "books/a_11111111.epub", None);
+        // Only on the drive: nothing here to lose.
+        assert_eq!(unsent_before_reset(local.path(), &device, &db).unwrap().books, 0);
+        fs::create_dir_all(local.path().join("books")).unwrap();
+        fs::write(local.path().join("books/a_11111111.epub"), b"x").unwrap();
+        let answer = |changes| Some(Unsent { known: true, books: 1, changes });
+        assert_eq!(unsent_before_reset(local.path(), &device, &db), answer(false));
+        // The same for a font.
+        fs::create_dir_all(local.path().join("imported-fonts")).unwrap();
+        fs::write(local.path().join(format!("imported-fonts/{}.ttf", "a".repeat(64))), b"x").unwrap();
+        assert_eq!(unsent_before_reset(local.path(), &device, &db), answer(true));
+    }
+
+    #[test]
+    fn what_cannot_be_told_is_not_called_sent() {
+        let known = |local: &Path, device: &str, db: &Db| unsent_before_reset(local, device, db).unwrap().known;
+        let (local, db, device) = drive_device();
+        assert!(known(local.path(), &device, &db));
+        // Kept by another version, damaged, unreadable.
+        fs::write(state_path(local.path()), br#"{"version":99,"account":"x"}"#).unwrap();
+        assert!(!known(local.path(), &device, &db));
+        fs::write(state_path(local.path()), b"{").unwrap();
+        assert!(!known(local.path(), &device, &db));
+        fs::remove_file(state_path(local.path())).unwrap();
+        fs::create_dir(state_path(local.path())).unwrap();
+        assert!(!known(local.path(), &device, &db));
+        fs::remove_dir(state_path(local.path())).unwrap();
+        // The sync folder is gone, then the account.
+        let data = migration::webdav_data_dir(local.path());
+        fs::remove_dir_all(&data).unwrap();
+        assert!(!known(local.path(), &device, &db));
+        fs::create_dir(&data).unwrap();
+        assert!(known(local.path(), &device, &db));
+        fs::remove_file(account_path(local.path())).unwrap();
+        assert!(!known(local.path(), &device, &db));
+    }
+
+    #[test]
+    fn only_a_device_on_the_drive_alone_is_asked() {
+        let (local, db, device) = drive_device();
+        migration::set_sync_enabled(local.path(), false).unwrap();
+        assert_eq!(unsent_before_reset(local.path(), &device, &db), None);
+        let icloud = TempDir::new().unwrap();
+        migration::set_shared_dir(local.path(), icloud.path()).unwrap();
+        migration::set_sync_enabled(local.path(), true).unwrap();
+        assert_eq!(unsent_before_reset(local.path(), &device, &db), None);
     }
 
     #[tokio::test]
