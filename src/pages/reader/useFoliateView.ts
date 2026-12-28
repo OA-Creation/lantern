@@ -87,6 +87,7 @@ import {
 } from "./reader-typography";
 import { isPhoneFormFactor, platform } from "../../services/platform";
 import type { SidePanel, TracesTab } from "./side-panel";
+import { isMobileTouchReaderNow } from "./tap-zones";
 
 /**
  * Mobile reader page-turn engine selector.
@@ -1307,9 +1308,9 @@ export function useFoliateView({
         const marker = autoMarkersRef.current.get(value);
         if (marker?.kind === "vocab" && !marker.tapsThrough) {
           if (!annotationClickShouldNavigate(ownerDocument?.getSelection() ?? null)) return;
-          // The tap reached the word first, and near a page edge on a phone its
+          // On a phone the tap reached the word first, and near a page edge its
           // card opens at once: the list is this word's answer, so only it stays.
-          setContextMenu(null);
+          if (isMobileTouchReaderNow()) setContextMenu(null);
           setActiveVocabCfi(marker.sourceLocation ?? value);
           setTracesTab("vocab");
           setSidePanel("traces");
