@@ -27,6 +27,9 @@ export interface SelectionSentenceContext {
   previousSentence?: string;
   /** The sentence immediately after the containing sentence, when present. */
   nextSentence?: string;
+  /** Only when the passage has the selection more than once: the words around
+   *  the one the reader selected, with it between ⟦ and ⟧. */
+  occurrence?: string;
 }
 
 const wrapperIds = new WeakMap<Element, number>();
@@ -1029,19 +1032,66 @@ export function expandRangeToWordBoundaries(range: Range, locale?: string): Rang
   return expanded;
 }
 
-export function contextForRange(range: Range, fallback: string): string {
-  let node: Node | null = range.commonAncestorContainer;
-  if (node.nodeType !== Node.ELEMENT_NODE) node = node.parentElement;
-  while (node && node.nodeType === Node.ELEMENT_NODE && !isBlockElement(node as Element)) {
-    node = node.parentNode;
+const MAX_CONTEXT_CHARS = 800;
+
+function blockAround(node: Node | null): Element | null {
+  let current = node;
+  while (current && !(current.nodeType === Node.ELEMENT_NODE && isBlockElement(current as Element))) {
+    current = current.parentNode;
   }
-  const context = (node ? visibleTextOfElement(node as Element) : "").trim() || fallback.trim();
-  if (context.length <= 800) return context;
+  return current as Element | null;
+}
+
+interface SelectionPassage {
+  /** The visible text of the selection's block, trimmed. */
+  text: string;
+  /** Where the selection starts in `text`; null when that cannot be told. */
+  at: number | null;
+}
+
+function passageOfRange(range: Range, selected: string): SelectionPassage {
+  const block = blockAround(range.commonAncestorContainer);
+  const whole = block ? visibleTextOfElement(block) : "";
+  const text = whole.trim();
+  if (!block || !selected || text.length <= selected.length) return { text, at: null };
+  try {
+    const before = range.cloneRange();
+    before.setStart(block, 0);
+    before.setEnd(range.startContainer, range.startOffset);
+    const indent = whole.length - whole.trimStart().length;
+    const at = text.indexOf(selected, Math.max(0, visibleTextOfRange(before).length - indent));
+    return { text, at: at < 0 ? null : at };
+  } catch {
+    return { text, at: null };
+  }
+}
+
+export function contextForRange(range: Range, fallback: string): string {
   const selected = visibleTextOfRange(range).trim();
-  const selectedIndex = context.indexOf(selected);
-  if (selectedIndex < 0) return context.slice(0, 800);
-  const start = Math.max(0, selectedIndex - 300);
-  return context.slice(start, Math.min(context.length, start + 800));
+  const { text, at } = passageOfRange(range, selected);
+  const context = text || fallback.trim();
+  if (context.length <= MAX_CONTEXT_CHARS) return context;
+  // The selection's own place: its words may also stand earlier in the block.
+  const start = Math.max(0, (at ?? context.indexOf(selected)) - 300);
+  return context.slice(start, start + MAX_CONTEXT_CHARS);
+}
+
+const OCCURRENCE_SIDE_CHARS = 80;
+
+/** `SelectionSentenceContext.occurrence` of a live selection. */
+function occurrenceOfRange(range: Range, selected: string, locale?: string): string | undefined {
+  const { text, at } = passageOfRange(range, selected);
+  // Counted in the whole block, also where `contextForRange` cuts the others
+  // off: a card saved for one place must not be taken for another.
+  // The plain search first: comparing letter by letter is slow in a long block.
+  const plain = selected.toLowerCase();
+  const lower = text.toLowerCase();
+  if (at === null || lower.indexOf(plain) === lower.lastIndexOf(plain)) return undefined;
+  if (textMatchOffsets(text, selected, locale).length < 2) return undefined;
+  const end = at + selected.length;
+  return collapseSpaces(
+    `${text.slice(Math.max(0, at - OCCURRENCE_SIDE_CHARS), at)}⟦${selected}⟧${text.slice(end, end + OCCURRENCE_SIDE_CHARS)}`,
+  );
 }
 
 const MAX_CONTEXT_SENTENCE_CHARS = 600;
@@ -1182,6 +1232,17 @@ export function sentenceContextForRange(
 ): SelectionSentenceContext | undefined {
   const selected = visibleTextOfRange(range).trim();
   if (!selected) return undefined;
+  const sentences = sentencesAroundRange(range, selected, fallback, locale);
+  const occurrence = occurrenceOfRange(range, selected, locale);
+  return occurrence ? { ...sentences, occurrence } : sentences;
+}
+
+function sentencesAroundRange(
+  range: Range,
+  selected: string,
+  fallback?: string,
+  locale?: string,
+): SelectionSentenceContext | undefined {
   try {
     const root = closestTextRunRoot(range.commonAncestorContainer);
     if (root && root.ownerDocument && typeof root.ownerDocument.createTreeWalker === "function") {

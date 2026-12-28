@@ -51,6 +51,8 @@ function configFor(config: CardDesignConfigV1, kind: LearningCardKind, ids: read
 export interface CardQuestion {
   text: string;
   context?: string | null;
+  /** Which of several places in `context` is meant (`SelectionSentenceContext.occurrence`). */
+  occurrence?: string | null;
   weaveReplacements?: unknown;
   kind: LearningCardKind;
   bookTitle?: string | null;
@@ -178,6 +180,7 @@ export async function askCard(transport: CardTransport, options: AskCardOptions)
       const response = await transport.invoke<CardAnswer>("ai_learning_card", {
         text: question.text,
         context: question.context ?? null,
+        occurrence: question.occurrence ?? null,
         weaveReplacements: question.weaveReplacements ?? null,
         kind: question.kind,
         bookTitle: question.bookTitle || null,

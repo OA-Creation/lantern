@@ -551,6 +551,8 @@ struct EvalLearningCardRequest {
     lookup_memory: Option<EvalLookupMemory>,
     text: String,
     context: Option<String>,
+    #[serde(default)]
+    occurrence: Option<String>,
     kind: String,
     book_title: Option<String>,
     book_author: Option<String>,
@@ -665,6 +667,7 @@ fn assemble_learning_card_request(request: &EvalLearningCardRequest) -> Value {
         &LearningCardInput {
             text: &request.text,
             context: request.context.as_deref(),
+            occurrence: request.occurrence.as_deref(),
             kind: &request.kind,
             book_title: request.book_title.as_deref(),
             book_author: request.book_author.as_deref(),
@@ -872,6 +875,7 @@ fn learning_card_eval_injects_profile_in_stable_prefix_and_omits_when_empty() {
             "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit."
                 .to_string(),
         ),
+        occurrence: None,
         kind: "word".to_string(),
         book_title: Some("The House of Usher".to_string()),
         book_author: Some("Edgar Allan Poe".to_string()),

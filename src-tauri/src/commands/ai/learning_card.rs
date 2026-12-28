@@ -1192,9 +1192,13 @@ impl ReadingAssistReplacements {
     }
 }
 
+/// Said only when the passage has the selection more than once.
+const OCCURRENCE_RULE: &str = "The selected text stands in the passage around it more than once. `selectedOccurrence` quotes the place the reader selected, with the selection between ⟦ and ⟧: explain that one, as its own sentence uses it, and describe no other place as if it were the selected one. Never print these marks.";
+
 pub(super) struct LearningCardInput<'a> {
     pub text: &'a str,
     pub context: Option<&'a str>,
+    pub occurrence: Option<&'a str>,
     pub kind: &'a str,
     pub book_title: Option<&'a str>,
     pub book_author: Option<&'a str>,
@@ -1257,6 +1261,11 @@ pub(super) fn assemble_learning_card(
         "selectedText": input.text,
         "surroundingContext": input.context,
     });
+    if let Some(occurrence) = input.occurrence.filter(|value| !value.trim().is_empty()) {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(OCCURRENCE_RULE);
+        user_payload["selectedOccurrence"] = occurrence.into();
+    }
     if let Some(replacements) =
         append_reading_assist_rule(&mut system_prompt, input.weave_replacements)
     {
@@ -1293,6 +1302,8 @@ pub(super) fn assemble_learning_card(
 pub async fn ai_learning_card(
     text: String,
     context: Option<String>,
+    // Which of several places in the context the reader selected.
+    occurrence: Option<String>,
     kind: String,
     book_title: Option<String>,
     book_author: Option<String>,
@@ -1332,6 +1343,13 @@ pub async fn ai_learning_card(
             )?;
         }
     }
+    if let Some(value) = occurrence.as_deref().filter(|value| !value.is_empty()) {
+        checked_learning_text(
+            value,
+            LEARNING_CARD_MAX_CONTEXT_CHARS,
+            "LEARNING_CARD_CONTEXT_INVALID",
+        )?;
+    }
     if request_id.len() > 128 || request_id.trim().is_empty() {
         return Err(AppError::Other("AI_REQUEST_ID_INVALID".to_string()));
     }
@@ -1340,6 +1358,7 @@ pub async fn ai_learning_card(
         &LearningCardInput {
             text: &text,
             context: context.as_deref(),
+            occurrence: occurrence.as_deref(),
             kind: &kind,
             book_title: book_title.as_deref(),
             book_author: book_author.as_deref(),
@@ -2196,6 +2215,7 @@ mod tests {
             let input = LearningCardInput {
                 text: "notice",
                 context: Some("notice"),
+                occurrence: Some("⟦notice⟧ this notice"),
                 kind: "word",
                 book_title: Some("A Plain Day"),
                 book_author: Some("Lantern"),
@@ -2242,6 +2262,7 @@ mod tests {
             &LearningCardInput {
                 text: "notice",
                 context: Some("notice"),
+                occurrence: None,
                 kind: "word",
                 book_title: None,
                 book_author: None,
@@ -2262,6 +2283,7 @@ mod tests {
             &LearningCardInput {
                 text: "notice",
                 context: Some("notice"),
+                occurrence: None,
                 kind: "word",
                 book_title: None,
                 book_author: None,
@@ -2397,6 +2419,7 @@ mod tests {
             &LearningCardInput {
                 text: "insufferable",
                 context: Some("A sense of insufferable gloom pervaded my spirit."),
+                occurrence: None,
                 kind: "word",
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
@@ -2432,6 +2455,7 @@ mod tests {
             &LearningCardInput {
                 text: "melancholy",
                 context: Some("Within view of the melancholy House of Usher."),
+                occurrence: None,
                 kind: "word",
                 book_title: Some("Another Novel"),
                 book_author: Some("Another Author"),
@@ -2452,6 +2476,7 @@ mod tests {
             &LearningCardInput {
                 text: "gloom",
                 context: Some("A sense of insufferable gloom pervaded my spirit."),
+                occurrence: None,
                 kind: "word",
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
@@ -2467,6 +2492,7 @@ mod tests {
             &LearningCardInput {
                 text: "pervaded",
                 context: Some("A sense of insufferable gloom pervaded my spirit."),
+                occurrence: None,
                 kind: "word",
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
@@ -2489,6 +2515,7 @@ mod tests {
                 &LearningCardInput {
                     text: "insufferable gloom",
                     context: Some("A sense of insufferable gloom pervaded my spirit."),
+                    occurrence: None,
                     kind,
                     book_title: Some("The House of Usher"),
                     book_author: Some("Edgar Allan Poe"),
@@ -2520,6 +2547,7 @@ mod tests {
         let input = LearningCardInput {
             text: "wry",
             context: Some("The woman at the counter gave him a wry smile."),
+            occurrence: None,
             kind: "word",
             book_title: Some("A Plain Day"),
             book_author: Some("Lantern"),
@@ -2536,6 +2564,37 @@ mod tests {
         assert_eq!(empty_msgs[0].content, off_msgs[0].content);
         assert!(!empty_msgs[0].content.contains("[Reader profile]"));
         assert!(!empty_msgs[0].content.contains("Prefer etymology"));
+    }
+
+    #[test]
+    fn the_selected_place_is_named_only_when_the_passage_repeats_the_word() {
+        let (_dir, db) = library_with_settings(&[]);
+        let ask = |occurrence| {
+            let input = LearningCardInput {
+                text: "bank",
+                context: Some("The bank stood on the river bank."),
+                occurrence,
+                kind: "word",
+                book_title: None,
+                book_author: None,
+                chapter: None,
+                card_config: "",
+                weave_replacements: None,
+            };
+            assemble_learning_card(&db, &input, 0).unwrap().0
+        };
+        let repeated = ask(Some("The bank stood on the river ⟦bank⟧."));
+        assert!(repeated[0].content.ends_with(OCCURRENCE_RULE));
+        let sent: serde_json::Value = serde_json::from_str(&repeated[1].content).unwrap();
+        assert_eq!(
+            sent["selectedOccurrence"],
+            "The bank stood on the river ⟦bank⟧."
+        );
+        for once in [None, Some("")] {
+            let messages = ask(once);
+            assert!(!messages[0].content.contains("selectedOccurrence"));
+            assert!(!messages[1].content.contains("selectedOccurrence"));
+        }
     }
 
     #[test]
@@ -2565,6 +2624,7 @@ mod tests {
             &LearningCardInput {
                 text: "dreary",
                 context: Some("Through a singularly dreary tract of country."),
+                occurrence: None,
                 kind: "word",
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),

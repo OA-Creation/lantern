@@ -97,6 +97,20 @@ test("a short card is asked for exactly as before", async () => {
   assert.equal(listeners.size, 0);
 });
 
+test("which of several places is meant goes with every request", async () => {
+  const places: unknown[] = [];
+  const { transport } = backend(({ ids }) => whole(ids));
+  const invoke = transport.invoke;
+  transport.invoke = async (command, args) => {
+    places.push(args.occurrence);
+    return invoke(command, args);
+  };
+  const { question } = asking(LONG_IDS);
+  await askCard(transport, asking(LONG_IDS, { question: { ...question, occurrence: "the river ⟦bank⟧" } }));
+  await askCard(transport, asking(WORD_IDS.slice(0, 5)));
+  assert.deepEqual(places, ["the river ⟦bank⟧", "the river ⟦bank⟧", null]);
+});
+
 test("a long card's requests cover every module once and join into one card", async () => {
   const arrived: string[] = [];
   const { transport, sent } = backend(({ ids }) => whole(ids));
