@@ -3,6 +3,8 @@
 use super::*;
 use crate::commands::shelf_auto_status::chapters::{self, Chapters, CHAPTERS, OVERVIEW};
 
+mod pause;
+
 const BOOK: &str = "flow-book";
 
 struct Shelf {
@@ -104,18 +106,18 @@ async fn an_order_is_gone_on_with_at_launch_unless_it_is_done_or_stopped() {
 
     chapters::cannot_be_read(&shelf.db, BOOK).unwrap();
     assert!(!open() && next_try(&shelf.db, BOOK, now).is_none());
-    assert!(chapters::try_again(&shelf.db, BOOK).unwrap() && open());
+    assert!(chapters::try_again(&shelf.db, BOOK, false).unwrap() && open());
 
     shelf.change(|chapters| {
         chapters.order.finish(CHAPTERS);
         chapters.order.finish(OVERVIEW);
     });
-    assert!(!open() && !chapters::try_again(&shelf.db, BOOK).unwrap());
+    assert!(!open() && !chapters::try_again(&shelf.db, BOOK, false).unwrap());
     // Given up on some of it: 「重试」 takes that up again.
     shelf.change(|chapters| {
         chapters.order.partial.insert(CHAPTERS.to_string(), "x".to_string());
     });
-    assert!(!open() && chapters::try_again(&shelf.db, BOOK).unwrap() && open());
+    assert!(!open() && chapters::try_again(&shelf.db, BOOK, false).unwrap() && open());
 }
 
 #[tokio::test]
@@ -329,10 +331,10 @@ async fn a_failed_chapter_is_not_ready_and_is_given_up_on_by_the_ledgers_rules()
 
     // 「重试」 asks for what is missing alone.
     shelf.fake.mode.store(ANSWER, Ordering::SeqCst);
-    assert!(chapters::try_again(&shelf.db, BOOK).unwrap());
+    assert!(chapters::try_again(&shelf.db, BOOK, false).unwrap());
     assert!(shelf.run().await > 0);
     assert_eq!(shelf.ready(), [0]);
-    assert!(!chapters::try_again(&shelf.db, BOOK).unwrap());
+    assert!(!chapters::try_again(&shelf.db, BOOK, false).unwrap());
 }
 
 #[tokio::test]
@@ -366,7 +368,7 @@ async fn a_key_gone_half_way_stops_the_order_and_it_goes_on_from_there() {
          UPDATE ai_profiles SET state = 'active', cooldown_until = NULL;",
     );
     shelf.fake.mode.store(ANSWER, Ordering::SeqCst);
-    assert!(chapters::try_again(&shelf.db, BOOK).unwrap());
+    assert!(chapters::try_again(&shelf.db, BOOK, false).unwrap());
     // As at a launch: what is on file says which book and which chapters.
     assert_eq!(chapters::unfinished(&shelf.db).unwrap(), [BOOK]);
     shelf.run().await;
@@ -422,7 +424,7 @@ async fn an_order_made_during_a_run_is_not_ended_by_it_and_the_whole_book_takes_
     let again = shelf().await;
     again.ask(&[0]);
     let ours = again.noted();
-    assert!(chapters::try_again(&again.db, BOOK).unwrap());
+    assert!(chapters::try_again(&again.db, BOOK, false).unwrap());
     let refused = || pass(false, "auth");
     chapters::end_pass(&again.db, BOOK, &ours, CHAPTERS, |_| refused()).unwrap();
     assert_eq!(again.noted().order, Entry::default());

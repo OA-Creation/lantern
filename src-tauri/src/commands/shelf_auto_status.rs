@@ -49,10 +49,11 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+use tokio::sync::watch;
 
 use crate::ai::grounding::relations::collect;
 use crate::ai::grounding::{aliases, context, extract::SectionText, index, paid, summarize, vector};
-use crate::ai::router;
+use crate::ai::{pause, router};
 use crate::commands::ai::learner::LearnerSettings;
 use crate::commands::pregloss::{self, CallFailures, Filled, PreglossChunk};
 use crate::commands::{sentence_gloss, weave};
@@ -189,6 +190,10 @@ struct Entry {
     /// The index the relationships were finished on (`index_mark`).
     #[serde(default)]
     relations_index: Option<String>,
+    /// 「暂停」: nothing of this goes on until the reader asks for it again,
+    /// not at the next launch either.
+    #[serde(default, skip_serializing_if = "is_false")]
+    paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,7 +212,8 @@ impl Entry {
 
     /// Whether the runner should take `job` up now.
     fn is_due(&self, job: &str, now: i64) -> bool {
-        !self.has_done(job)
+        !self.paused
+            && !self.has_done(job)
             && !self.skipped.iter().any(|skipped| skipped == job)
             && !self.failed.contains_key(job)
             // A due time further off than any wait means the clock was moved.
@@ -255,6 +261,7 @@ impl Entry {
 
     /// The reader asks again: everything that is not finished is due now.
     fn try_again(&mut self) {
+        self.paused = false;
         self.failed.clear();
         self.retry.clear();
         let partial = std::mem::take(&mut self.partial);
@@ -318,6 +325,14 @@ pub(crate) fn remedy(error: &AppError) -> Remedy {
     }
 }
 
+impl Pass {
+    /// What a pause left undone is no failure of the job's: it is still to be
+    /// done, and counts as no try.
+    fn cut_short(&self) -> bool {
+        self.missing && pause::is_paused()
+    }
+}
+
 /// Write down what a pass over `job` came to: finished, tried again later,
 /// finished without what could not be had, or stopped for the reader.
 fn settle(entry: &mut Entry, job: &str, pass: &Pass, now: i64) {
@@ -362,6 +377,9 @@ fn record_pass<R: Runtime>(
     job: &str,
     pass: &Pass,
 ) -> AppResult<()> {
+    if pass.cut_short() {
+        return Ok(());
+    }
     update_ledger(db, |ledger| {
         if let Some(entry) = ledger.get_mut(book_id) {
             settle(entry, job, pass, crate::time::now_ms());
@@ -519,6 +537,9 @@ pub struct ShelfAutoStatus {
     /// True when the book was explicitly prepared via 「整理整本书」.
     #[serde(default, skip_serializing_if = "is_false")]
     pub whole_book: bool,
+    /// 「暂停」: `state` is how the book was left.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
 }
 
 /// What the runner is doing, as the status read needs it.
@@ -746,6 +767,7 @@ fn book_status(
         state,
         items,
         whole_book: entry.whole_book,
+        paused: entry.paused,
     }))
 }
 
@@ -907,10 +929,13 @@ fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>
 /// - With `whole_book = Some(true)`: explicitly queue the whole-book suite
 ///   (every chapter's reading aids, passage locators, person aliases,
 ///   book/section summaries, and relationships) for each requested book.
+/// - With `go_on = Some(true)`, 「继续」: a book that was paused as well. The
+///   shelf also retries by itself, and must not end a pause.
 #[tauri::command(async)]
 pub fn retry_shelf_auto_status(
     book_ids: Vec<String>,
     whole_book: Option<bool>,
+    go_on: Option<bool>,
     app: AppHandle,
     db: State<'_, Db>,
 ) -> AppResult<()> {
@@ -939,22 +964,9 @@ pub fn retry_shelf_auto_status(
         }
         return Ok(());
     }
-    let followed = update_ledger(&db, |ledger| {
-        let mut followed = Vec::new();
-        for book_id in &book_ids {
-            if let Some(entry) = ledger.get_mut(book_id) {
-                entry.try_again();
-                followed.push(book_id.clone());
-            }
-        }
-        followed
-    })?;
-    for book_id in &book_ids {
-        match chapters::try_again(&db, book_id) {
-            Ok(true) if !followed.contains(book_id) => push(&app, book_id.clone()),
-            Ok(_) => {}
-            Err(error) => log::warn!("shelf auto status: chapters of {book_id}: {error}"),
-        }
+    let (followed, chapters_only) = take_up(&db, &book_ids, go_on.unwrap_or(false))?;
+    for book_id in chapters_only {
+        push(&app, book_id);
     }
     for book_id in followed {
         let difficulty_failed = db
@@ -977,6 +989,110 @@ pub fn retry_shelf_auto_status(
     Ok(())
 }
 
+/// 「重试」 and 「继续」: the followed books that go on, and those with nothing
+/// but an order for some chapters to go on with.
+fn take_up(
+    db: &Db,
+    book_ids: &[String],
+    paused_too: bool,
+) -> AppResult<(Vec<String>, Vec<String>)> {
+    let mut chapters = Vec::new();
+    let resting: Vec<String> = read_ledger(&db.reader())
+        .into_iter()
+        .filter(|(_, entry)| entry.whole_book && entry.paused)
+        .map(|(book_id, _)| book_id)
+        .collect();
+    for book_id in book_ids {
+        // The whole book does what an order at its end went without.
+        if paused_too
+            && resting.contains(book_id)
+            && !chapters::has_open(&db.reader(), book_id)?
+        {
+            continue;
+        }
+        match chapters::try_again(db, book_id, paused_too) {
+            Ok(true) => chapters.push(book_id.clone()),
+            Ok(false) => {}
+            Err(error) => log::warn!("shelf auto status: chapters of {book_id}: {error}"),
+        }
+    }
+    let followed = update_ledger(db, |ledger| {
+        let mut followed = Vec::new();
+        for book_id in book_ids {
+            // The whole book was paused, and then some chapters asked for:
+            // it is those that go on.
+            let rests = |entry: &Entry| {
+                entry.paused && (!paused_too || (entry.whole_book && chapters.contains(book_id)))
+            };
+            if let Some(entry) = ledger.get_mut(book_id).filter(|entry| !rests(entry)) {
+                entry.try_again();
+                followed.push(book_id.clone());
+            }
+        }
+        followed
+    })?;
+    chapters.retain(|book_id| !followed.contains(book_id));
+    Ok((followed, chapters))
+}
+
+/// Note that the book rests; whether it had anything to go on with.
+fn rest(db: &Db, book_id: &str) -> AppResult<bool> {
+    let chapters = chapters::rest(db, book_id)?;
+    let ids = [book_id.to_string()];
+    // The word count is made here and costs nothing.
+    let open = load_statuses(db, Some(&ids), &RunnerView::default())?
+        .iter()
+        .flat_map(|status| &status.items)
+        .any(|item| {
+            use AutoState::{Queued, Retrying, Running};
+            item.job != DIFFICULTY && matches!(item.state, Queued | Running | Retrying)
+        });
+    let whole = open
+        && update_ledger(db, |ledger| {
+            let entry = ledger.get_mut(book_id).filter(|entry| !entry.paused);
+            entry.map(|entry| entry.paused = true).is_some()
+        })?;
+    Ok(chapters || whole)
+}
+
+/// Whether nothing of the book is to be gone on with, by what is on file.
+fn rests(db: &Db, book_id: &str) -> bool {
+    let conn = db.reader();
+    let chapters = chapters::read(&conn, book_id).ok().flatten();
+    !chapters.is_some_and(|chapters| chapters.unfinished())
+        && read_ledger(&conn).get(book_id).is_none_or(|entry| entry.paused)
+}
+
+/// 「暂停」: the book is left as it is until the reader asks for it again, by
+/// 「继续」 (`retry_shelf_auto_status`, `go_on`) or by a new order. What is on its way is
+/// still answered and kept.
+#[tauri::command(async)]
+pub fn pause_shelf_auto_status(
+    book_id: String,
+    app: AppHandle,
+    db: State<'_, Db>,
+) -> AppResult<bool> {
+    crate::sync::validation::validate_entity_id(&book_id)?;
+    pause_book(&app, &db, &book_id)
+}
+
+fn pause_book<R: Runtime>(app: &AppHandle<R>, db: &Db, book_id: &str) -> AppResult<bool> {
+    // First on file: a run that starts in between reads it there.
+    let paused = rest(db, book_id)?;
+    if paused {
+        with_runner(|runner| {
+            // A turn it still has in the queue finds it paused and does nothing.
+            if runner.current.as_deref() == Some(book_id) {
+                if let Some(pause) = &runner.pause {
+                    pause.send_replace(true);
+                }
+            }
+        });
+    }
+    emit(app, book_id);
+    Ok(paused)
+}
+
 fn emit<R: Runtime>(app: &AppHandle<R>, book_id: &str) {
     let _ = app.emit(EVENT, serde_json::json!({ "bookId": book_id }));
 }
@@ -991,6 +1107,8 @@ struct Runner {
     current: Option<String>,
     job: Option<String>,
     active: bool,
+    /// Pauses the run over `current`.
+    pause: Option<watch::Sender<bool>>,
     /// Books with a timer running for their next try, and when it fires.
     wakes: BTreeMap<String, i64>,
 }
@@ -1078,6 +1196,9 @@ pub fn resume<R: Runtime>(app: AppHandle<R>) {
     };
     let ledger = read_ledger(&db.reader());
     for status in statuses {
+        if ledger.get(&status.book_id).is_some_and(|entry| entry.paused) {
+            continue;
+        }
         // A stop waits for 「重试」 or for the model to answer again.
         let unfinished = status.items.iter().any(|item| {
             use AutoState::{Queued, Retrying, Running};
@@ -1179,7 +1300,10 @@ fn next_try(db: &Db, book_id: &str, now: i64) -> Option<i64> {
         return None;
     }
     let entry = read_ledger(&conn).remove(book_id).unwrap_or_default();
-    let waiting = entry.retry.iter().filter(|(job, _)| entry.wants(&conn, job));
+    let waiting = entry
+        .retry
+        .iter()
+        .filter(|(job, _)| !entry.paused && entry.wants(&conn, job));
     let chapters = chapters::next_try(&conn, book_id);
     let at = waiting.map(|(_, retry)| retry.at).chain(chapters).min()?;
     Some(at.clamp(now + RETRY_WAITS_MS[0], now + BUSY_WAIT_MS))
@@ -1247,9 +1371,12 @@ fn push<R: Runtime>(app: &AppHandle<R>, book_id: String) {
 async fn work<R: Runtime>(app: AppHandle<R>) {
     let mut not_ready: BTreeMap<String, u32> = BTreeMap::new();
     loop {
+        let (pause, paused) = watch::channel(false);
+        let pause_sent = paused.clone();
         let next = with_runner(|runner| {
             let next = runner.queue.pop_front();
             runner.current = next.clone();
+            runner.pause = Some(pause);
             if next.is_none() {
                 runner.active = false;
             }
@@ -1257,13 +1384,27 @@ async fn work<R: Runtime>(app: AppHandle<R>) {
         });
         let Some(book_id) = next else { return };
         emit(&app, &book_id);
-        // Once per turn in the queue, not on every wait for the book's text.
-        if !not_ready.contains_key(&book_id) {
-            tidy_title(&app, &book_id).await;
-        }
-        let outcome = run_book(&app, &book_id).await;
+        let outcome = pause::scope(paused, async {
+            // Once per turn in the queue, not on every wait for the book's text.
+            if !not_ready.contains_key(&book_id) {
+                tidy_title(&app, &book_id).await;
+            }
+            match run_book(&app, &book_id).await {
+                // Nothing to wait for: 「继续」 queues the book itself.
+                Ok(_) if pause::is_paused() => Ok(Ran::Finished),
+                outcome => outcome,
+            }
+        })
+        .await;
+        // Asked for again just before the pause reached the run: that asking
+        // may have been this very turn.
+        let again = *pause_sent.borrow() && !rests(&app.state::<Db>(), &book_id);
         with_runner(|runner| {
             runner.current = None;
+            runner.pause = None;
+            if again && !runner.queue.contains(&book_id) {
+                runner.queue.push_back(book_id.clone());
+            }
             runner.job = None;
         });
         match outcome {
@@ -1299,7 +1440,7 @@ async fn tidy_title<R: Runtime>(app: &AppHandle<R>, book_id: &str) {
     let wanted = read_ledger(&db.reader())
         .get(book_id)
         .is_some_and(|entry| {
-            entry.whole_book && !entry.done.iter().any(|done| done == book_title::JOB_ID)
+            entry.whole_book && !entry.paused && !entry.done.iter().any(|done| done == book_title::JOB_ID)
         });
     if !wanted {
         return;
@@ -1366,21 +1507,28 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         }
     }
 
-    match chapters::run(app, &db, &secrets, book_id).await? {
+    // On the heap: together these runs are deeper than a thread's stack is long.
+    match Box::pin(chapters::run(app, &db, &secrets, book_id)).await? {
         Some(Ran::NotReady) => return Ok(Ran::NotReady),
         // Chapters asked for and nothing else: such a book is not in the
         // ledger, and gets none of what the switches give a followed one.
         Some(Ran::Finished) if entry.is_none() => return Ok(Ran::Finished),
         _ => {}
     }
+    if entry.as_ref().is_some_and(|entry| entry.paused) {
+        return Ok(Ran::Finished);
+    }
     let entry = reopen_gaps(&db, book_id, entry.unwrap_or_default())?;
     reopen_relations(&db, book_id)?;
 
     if entry.whole_book {
-        run_reading_aids(app, &db, &secrets, book_id, &entry).await?;
+        Box::pin(run_reading_aids(app, &db, &secrets, book_id, &entry)).await?;
     }
 
     for job in AI_JOBS {
+        if pause::is_paused() {
+            return Ok(Ran::Finished);
+        }
         if !entry.is_due(job, crate::time::now_ms()) {
             continue;
         }
@@ -1435,12 +1583,20 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
             }
             Pass::whole(outcome)
         };
-        record_pass(app, &db, book_id, job, &pass)?;
-        if job == context::JOB_ID && (pass.wrote || !pass.missing) {
+        // Before the job counts as done: vectors that a pause leaves out are
+        // made when the book goes on.
+        if job == context::JOB_ID && (pass.wrote || !pass.missing) && !pause::is_paused() {
             refresh_embeddings_after_context(&db, &secrets, book_id).await;
         }
+        if pause::is_paused() {
+            return Ok(Ran::Finished);
+        }
+        record_pass(app, &db, book_id, job, &pass)?;
     }
 
+    if pause::is_paused() {
+        return Ok(Ran::Finished);
+    }
     if entry.whole_book && entry.is_due(SUMMARY_JOB, crate::time::now_ms()) {
         if summarize::overview_in_progress(book_id).is_some() {
             return Ok(Ran::NotReady);
@@ -1480,6 +1636,9 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         record_pass(app, &db, book_id, SUMMARY_JOB, &pass)?;
     }
 
+    if pause::is_paused() {
+        return Ok(Ran::Finished);
+    }
     // Made from the summaries: while some of those are to come, wait.
     let latest = read_ledger(&db.reader())
         .remove(book_id)
@@ -1508,6 +1667,9 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         record_pass(app, &db, book_id, aliases::JOB_ID, &pass)?;
     }
 
+    if pause::is_paused() {
+        return Ok(Ran::Finished);
+    }
     // As it is now: the jobs before this one take long.
     let latest = read_ledger(&db.reader())
         .remove(book_id)
@@ -1544,7 +1706,7 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         // What came of an order that was taken back says nothing about one
         // made since.
         update_ledger(&db, |ledger| {
-            if stands(ledger) {
+            if stands(ledger) && !pass.cut_short() {
                 // Pressed while its rows were coming back: what came to nothing
                 // is still to be asked about again, by the turn that follows.
                 let entry = ledger.get_mut(book_id);
@@ -1563,7 +1725,7 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
     }
 
     if !entry.whole_book {
-        run_reading_aids(app, &db, &secrets, book_id, &entry).await?;
+        Box::pin(run_reading_aids(app, &db, &secrets, book_id, &entry)).await?;
     }
     Ok(Ran::Finished)
 }
@@ -1830,6 +1992,9 @@ async fn run_reading_aids<R: Runtime>(
             // A switch turned off mid-book stops automatic runs at the next
             // section; explicit 「整理整本书」 runs through to the end.
             if !entry.wants(&db.reader(), job) {
+                return Ok(());
+            }
+            if pause::is_paused() {
                 return Ok(());
             }
             let (section, chunks) = part;

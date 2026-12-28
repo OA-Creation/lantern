@@ -29,6 +29,8 @@ export interface ShelfAutoStatus {
   items: ShelfAutoItem[];
   /** True when the book was explicitly queued via 「整理整本书」. */
   wholeBook?: boolean;
+  /** The reader paused it: only the reader takes it up again. */
+  paused?: boolean;
 }
 
 /** What a card shows: the book's status, with background work held for the reader folded in. */

@@ -67,6 +67,11 @@ Desktop: a popover under the line. Touch: a bottom sheet.
   Kept in one device-local setting per book, `shelf_chapters_<id>`, never in
   the ledger: a job in the ledger's `done` stands for the whole book, and
   4.4.1 and older would prepare a whole book for any entry they find.
+- **Pause.** `pause_shelf_auto_status` marks the ledger entry or the chapter
+  order as paused, so that neither a launch nor a timer takes it up, and ends
+  the run: `ai/pause.rs` lets no new request out, while those on their way are
+  answered and kept. `retry_shelf_auto_status` with `goOn`, or a new order, goes on; a plain
+  retry, which the shelf also does by itself, leaves a paused book alone.
 - **Read.** `list_shelf_auto_status(bookIds?)` answers for the whole shelf in
   one call, nothing at all without a background model. A book done and
   opened, or deleted, leaves the ledger there.
