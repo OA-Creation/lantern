@@ -84,6 +84,15 @@ test("a word on the watchlist, which the list does not show, leaves the tap to t
   assert.deepEqual(await tapOver(HIGHLIGHT, WATCHED), [HIGHLIGHT]);
 });
 
+test("a word both saved and watched opens the list, whichever row comes last", () => {
+  const saved = { cfi: SAVED, list_status: "confirmed" } as const;
+  const watched = { cfi: WATCHED, list_status: "watchlist" } as const;
+  const opensSaved = { color: "blue", kind: "vocab", sourceLocation: SAVED, tapsThrough: false };
+  assert.deepEqual(vocabMarker(watched, "blue", vocabMarker(saved, "red")), opensSaved);
+  assert.deepEqual(vocabMarker(saved, "blue", vocabMarker(watched, "red")), opensSaved);
+  assert.equal(vocabMarker(watched, "blue", { color: "red", kind: "lookup" }).tapsThrough, true);
+});
+
 test("a highlight still answers while a jump's flash is drawn in its place", async () => {
   assert.deepEqual(await tapOver(HIGHLIGHT, HIGHLIGHT), [HIGHLIGHT]);
 });

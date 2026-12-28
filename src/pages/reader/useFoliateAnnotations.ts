@@ -314,17 +314,22 @@ export function markAnswersTap(
 
 /**
  * The mark under a vocabulary word. Tapping one opens the vocabulary list, which
- * leaves watchlist words out, so theirs lets the tap through to the word.
+ * leaves watchlist words out, so theirs lets the tap through to the word —
+ * unless `drawn`, the mark already at this place, is the same word saved on
+ * another device: sync can leave a row of each kind, and the saved one answers.
  */
 export function vocabMarker(
   word: Pick<DictionaryWord, "cfi" | "list_status">,
   color: string,
+  drawn?: FoliateMarker,
 ): FoliateMarker {
+  const watched = word.list_status === "watchlist";
+  if (watched && drawn?.kind === "vocab" && !drawn.tapsThrough) return { ...drawn, color };
   return {
     color,
     kind: "vocab",
     sourceLocation: word.cfi ?? undefined,
-    tapsThrough: word.list_status === "watchlist",
+    tapsThrough: watched,
   };
 }
 
@@ -710,7 +715,7 @@ export function useFoliateAnnotations({
         const mark = wordMarkerForMastery(word.mastery);
         if (!mark || !settings[mark.visibility]) continue;
         const visibleCfi = visibleWordLocation(word.cfi, word.word);
-        if (visibleCfi) next.set(visibleCfi, vocabMarker(word, mark.color));
+        if (visibleCfi) next.set(visibleCfi, vocabMarker(word, mark.color, next.get(visibleCfi)));
       }
     }
     autoMarkersRef.current = next;
