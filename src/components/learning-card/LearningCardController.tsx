@@ -251,7 +251,13 @@ export default function LearningCardController({
     const design = JSON.parse(configJson) as CardDesignConfigV1;
     const card = design.cards[interaction.kind];
     const replacements = readingAssistReplacementsOf(interaction);
-    const cacheSignature = learningCardCacheSignature(card, replacements ? JSON.stringify(replacements) : undefined);
+    // Saved cards are also found by passage, so a word that stands in it twice
+    // is told apart here.
+    const occurrence = interaction.sentenceContext?.occurrence;
+    const cacheSignature = learningCardCacheSignature(
+      card,
+      [replacements && JSON.stringify(replacements), occurrence].filter(Boolean).join("|"),
+    );
     // A retry after part of the card was lost asks for that part alone; what
     // the reader already has stays. Trying another model asks it for the whole
     // card, so its answer is not patched into the one that disappointed.
@@ -327,6 +333,7 @@ export default function LearningCardController({
         question: {
           text: interaction.text,
           context: interaction.context,
+          occurrence,
           weaveReplacements: replacements,
           kind: interaction.kind,
           bookTitle: opened.bookTitle,
