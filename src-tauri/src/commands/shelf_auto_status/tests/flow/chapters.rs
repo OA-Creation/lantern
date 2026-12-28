@@ -516,3 +516,50 @@ async fn the_menu_goes_on_after_what_is_ready_or_being_prepared() {
     };
     assert_eq!((at(2), at(9)), ((true, 4, Some(3)), (true, 4, None)));
 }
+
+#[tokio::test]
+async fn the_shelf_says_how_far_the_chosen_chapters_are() {
+    let shelf = shelf().await;
+    let said = |runner: &RunnerView| shelf_statuses(&shelf.db, None, runner).unwrap().pop();
+    let now = || {
+        let status = said(&RunnerView::default()).unwrap();
+        (status.state, status.paused, status.chapters.unwrap())
+    };
+    assert_eq!(said(&RunnerView::default()), None);
+    shelf.ask(&[1, 2]);
+    shelf.change(|chapters| {
+        chapters.ready.insert(1);
+    });
+    let runner = RunnerView {
+        current: Some(BOOK.to_string()),
+        section: Some(2),
+        ..RunnerView::default()
+    };
+    let status = said(&runner).unwrap();
+    let chapters = status.chapters.unwrap();
+    assert_eq!((status.state, status.items.len()), (AutoState::Running, 0));
+    assert_eq!((chapters.asked_ranges, chapters.total), (vec![[2, 3]], 2));
+    assert_eq!((chapters.done, chapters.current), (1, Some(3)));
+    assert_eq!((chapters.ready, chapters.count, chapters.ready_ranges), (1, 4, vec![[2, 2]]));
+    assert_eq!(now().0, AutoState::Queued);
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert_eq!((now().0, now().1), (AutoState::Queued, true));
+
+    // The whole book speaks for itself, unless it rests while chapters go on.
+    shelf.whole_book();
+    assert_eq!(said(&RunnerView::default()).unwrap().chapters, None);
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert!(said(&RunnerView::default()).unwrap().paused);
+    shelf.ask(&[2]);
+    assert_eq!((now().0, now().1, now().2.total), (AutoState::Queued, false, 1));
+    shelf.run().await;
+    assert_eq!(said(&RunnerView::default()).unwrap().chapters, None);
+    shelf.sql("DELETE FROM settings WHERE key = 'shelf_auto_status'");
+    let (state, _, chapters) = now();
+    assert_eq!((state, chapters.ready, chapters.ready_ranges), (AutoState::Done, 2, vec![[2, 3]]));
+    shelf.change(|chapters| {
+        chapters.ready.insert(0);
+        chapters.text = "another".to_string();
+    });
+    assert_eq!(said(&RunnerView::default()), None, "of another text");
+}

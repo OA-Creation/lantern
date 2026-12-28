@@ -540,6 +540,10 @@ pub struct ShelfAutoStatus {
     /// 「暂停」: `state` is how the book was left.
     #[serde(default, skip_serializing_if = "is_false")]
     pub paused: bool,
+    /// Only some chapters were asked for: then this and `state` say it all,
+    /// and `items` is empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<chapters::status::ChapterStatus>,
 }
 
 /// What the runner is doing, as the status read needs it.
@@ -548,6 +552,8 @@ struct RunnerView {
     current: Option<String>,
     /// The reading aid the runner is on, for `current`.
     job: Option<String>,
+    /// The chapter an order for some chapters is on.
+    section: Option<i64>,
 }
 
 fn item(job: &str, state: AutoState) -> AutoItem {
@@ -768,6 +774,7 @@ fn book_status(
         items,
         whole_book: entry.whole_book,
         paused: entry.paused,
+        chapters: None,
     }))
 }
 
@@ -828,12 +835,23 @@ fn load_statuses(
     Ok(statuses)
 }
 
+/// `load_statuses`, and what is to be said about chosen chapters.
+fn shelf_statuses(
+    db: &Db,
+    book_ids: Option<&[String]>,
+    runner: &RunnerView,
+) -> AppResult<Vec<ShelfAutoStatus>> {
+    let mut statuses = load_statuses(db, book_ids, runner)?;
+    chapters::status::add_to(&mut statuses, &db.reader(), book_ids, runner)?;
+    Ok(statuses)
+}
+
 #[tauri::command(async)]
 pub fn list_shelf_auto_status(
     book_ids: Option<Vec<String>>,
     db: State<'_, Db>,
 ) -> AppResult<Vec<ShelfAutoStatus>> {
-    load_statuses(&db, book_ids.as_deref(), &runner_view())
+    shelf_statuses(&db, book_ids.as_deref(), &runner_view())
 }
 
 /// The reader opened the book. A finished book leaves the shelf's attention
@@ -1106,6 +1124,7 @@ struct Runner {
     queue: VecDeque<String>,
     current: Option<String>,
     job: Option<String>,
+    section: Option<i64>,
     active: bool,
     /// Pauses the run over `current`.
     pause: Option<watch::Sender<bool>>,
@@ -1124,6 +1143,7 @@ fn runner_view() -> RunnerView {
     with_runner(|runner| RunnerView {
         current: runner.current.clone(),
         job: runner.job.clone(),
+        section: runner.section,
     })
 }
 
@@ -1226,9 +1246,13 @@ pub fn resume<R: Runtime>(app: AppHandle<R>) {
 /// The book's text may have been indexed anew: what went with the old index
 /// comes back.
 pub fn on_index_ready<R: Runtime>(app: &AppHandle<R>, db: &Db, book_id: &str) {
+    // The runner gives a book up that waits too long for its text.
+    let chapters = chapters::read(&db.reader(), book_id).ok().flatten();
+    let waiting = chapters.is_some_and(|it| it.unfinished() && it.order.retry.is_empty())
+        && with_runner(|runner| runner.current.as_deref() != Some(book_id));
     match reopen_relations(db, book_id) {
-        Ok(true) => push(app, book_id.to_string()),
-        Ok(false) => {}
+        Ok(reopened) if reopened || waiting => push(app, book_id.to_string()),
+        Ok(_) => {}
         Err(error) => log::warn!("shelf auto status: {book_id} not looked at: {error}"),
     }
 }
@@ -1406,6 +1430,7 @@ async fn work<R: Runtime>(app: AppHandle<R>) {
                 runner.queue.push_back(book_id.clone());
             }
             runner.job = None;
+            runner.section = None;
         });
         match outcome {
             Ok(Ran::Finished) => {
