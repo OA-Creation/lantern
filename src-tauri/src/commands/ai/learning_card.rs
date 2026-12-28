@@ -10,8 +10,8 @@ use tauri::{AppHandle, State};
 use super::context::learner::LearnerSettings;
 use super::lookup::learning_card_memory_block;
 use super::prompt::{
-    book_reference_block, checked_learning_text, explanation_matches_translation,
-    learning_language_strategy, strip_single_json_fence,
+    book_reference_block, card_language_reminder, checked_learning_text,
+    explanation_matches_translation, learning_language_strategy, strip_single_json_fence,
 };
 use super::stream::ensure_stream_credentials_ready;
 use super::ChatMessage;
@@ -1263,6 +1263,17 @@ pub(super) fn assemble_learning_card(
         user_payload["readingAssistReplacements"] = serde_json::to_value(replacements)
             .map_err(|error| AppError::Other(error.to_string()))?;
     }
+    // Last, after everything else in the system prompt.
+    let modules = &request.modules;
+    let translates = modules.iter().any(|m| m.id == "target_translation");
+    if let Some(reminder) = card_language_reminder(
+        &learner.explanation_mode,
+        &learner.cefr,
+        translates.then_some(learner.translation_language.as_str()),
+        modules.iter().any(|m| m.instructions.is_some()),
+    ) {
+        system_prompt.push_str(&reminder);
+    }
     let messages = vec![
         ChatMessage {
             role: "system".to_string(),
@@ -2166,6 +2177,51 @@ mod tests {
             }
         }
         (dir, db)
+    }
+
+    #[test]
+    fn the_language_of_a_card_is_the_last_thing_said() {
+        let replacements = ReadingAssistReplacements {
+            pairs: vec![LearningCardReplacement {
+                english: "notice".to_string(),
+                original: "注意到".to_string(),
+                kind: "word".to_string(),
+                selected: None,
+            }],
+            order: vec![[0, 1]],
+            omitted_occurrence_count: 0,
+        };
+        let ending = |settings: &[(&str, &str)]| {
+            let (_dir, db) = library_with_settings(settings);
+            let input = LearningCardInput {
+                text: "notice",
+                context: Some("notice"),
+                kind: "word",
+                book_title: Some("A Plain Day"),
+                book_author: Some("Lantern"),
+                chapter: Some("Chapter 1"),
+                card_config: "",
+                weave_replacements: Some(&replacements),
+            };
+            let (messages, request) = assemble_learning_card(&db, &input, 0).unwrap();
+            let own = request.modules.iter().any(|m| m.id == "target_translation");
+            let system = messages[0].content.clone();
+            (system.rsplit("\n\n").next().unwrap().to_string(), own)
+        };
+        for settings in [
+            [
+                ("explanation_mode", "adaptive_bilingual"),
+                ("cefr_level", "B1"),
+            ],
+            [("explanation_mode", "chinese"), ("cefr_level", "B1")],
+        ] {
+            let (last, own) = ending(&settings);
+            let (mode, level) = (settings[0].1, settings[1].1);
+            let wanted = card_language_reminder(mode, level, own.then_some("zh"), false).unwrap();
+            assert_eq!(last, wanted.trim_start(), "{mode}");
+        }
+        let (last, _) = ending(&[("explanation_mode", "english_by_level")]);
+        assert!(!last.contains("settle the language"));
     }
 
     #[test]
