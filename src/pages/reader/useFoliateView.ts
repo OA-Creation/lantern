@@ -1307,6 +1307,9 @@ export function useFoliateView({
         const marker = autoMarkersRef.current.get(value);
         if (marker?.kind === "vocab" && !marker.tapsThrough) {
           if (!annotationClickShouldNavigate(ownerDocument?.getSelection() ?? null)) return;
+          // The tap reached the word first, and near a page edge on a phone its
+          // card opens at once: the list is this word's answer, so only it stays.
+          setContextMenu(null);
           setActiveVocabCfi(marker.sourceLocation ?? value);
           setTracesTab("vocab");
           setSidePanel("traces");
