@@ -61,6 +61,12 @@ Desktop: a popover under the line. Touch: a bottom sheet.
   text, wrong language), section progress for the reading aids, and whether
   the book was opened. Chunk counts for the passage locators come from
   `book_chunks`; the word count from `book_difficulty`. No migration.
+- **Chapters.** `shelf_auto_status/chapters.rs` takes down an order for chosen chapters
+  (`prepare_book_chapters`), to be carried out as reading aids, locators and summary,
+  chapter by chapter, the overview once at the end, no people or relationships.
+  Kept in one device-local setting per book, `shelf_chapters_<id>`, never in
+  the ledger: a job in the ledger's `done` stands for the whole book, and
+  4.4.1 and older would prepare a whole book for any entry they find.
 - **Read.** `list_shelf_auto_status(bookIds?)` answers for the whole shelf in
   one call, nothing at all without a background model. A book done and
   opened, or deleted, leaves the ledger there.

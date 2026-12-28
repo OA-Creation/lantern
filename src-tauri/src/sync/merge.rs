@@ -919,11 +919,12 @@ fn cascade_delete_book(tx: &Transaction, id: &str, ts: i64) -> AppResult<()> {
     // tombstone: the keys are not on the sync whitelist, so no peer ever had
     // them, and the book's own tombstone already makes this deletion converge.
     tx.execute_cached(
-        "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
+        "DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4)",
         params![
             format!("book_spoiler_guard_{id}"),
             crate::ai::grounding::summarize::rewrite_key(id),
-            crate::commands::book_title::suggestion_key(id)
+            crate::commands::book_title::suggestion_key(id),
+            crate::commands::shelf_auto_status::chapters::key(id)
         ],
     )?;
     for (table, column) in BOOK_OWNED_TABLES {

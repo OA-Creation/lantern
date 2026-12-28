@@ -459,6 +459,8 @@ fn only_a_minority_of_gaps_is_gone_back_for() {
 }
 
 mod flow {
+    mod chapters;
+
     use std::io::Write;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -571,7 +573,7 @@ mod flow {
         base
     }
 
-    fn write_book(directory: &std::path::Path) {
+    fn write_book(directory: &std::path::Path, chapters: usize) {
         let paragraph = |chapter: usize, n: usize| {
             format!("<p>Chapter {chapter}, paragraph {n}: it is a truth universally acknowledged that a single man in possession of a good fortune must be in want of a wife, however little known the feelings or views of such a man may be.</p>")
         };
@@ -585,16 +587,21 @@ mod flow {
         let file = std::fs::File::create(directory.join("books/book.epub")).unwrap();
         let mut zip = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default();
-        let (one, two) = (chapter(1), chapter(2));
+        let each = |line: fn(usize) -> String| (1..=chapters).map(line).collect::<String>();
+        let items = each(|n| format!("<item id=\"c{n}\" href=\"{n}.xhtml\" media-type=\"application/xhtml+xml\"/>"));
+        let spine = each(|n| format!("<itemref idref=\"c{n}\"/>"));
+        let package = format!("<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"2.0\" unique-identifier=\"id\"><metadata><dc:identifier id=\"id\">test</dc:identifier><dc:title>Test</dc:title><dc:language>en</dc:language></metadata><manifest>{items}</manifest><spine>{spine}</spine></package>");
         for (name, contents) in [
             ("mimetype", "application/epub+zip"),
             ("META-INF/container.xml", "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"),
-            ("OEBPS/content.opf", "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"2.0\" unique-identifier=\"id\"><metadata><dc:identifier id=\"id\">test</dc:identifier><dc:title>Test</dc:title><dc:language>en</dc:language></metadata><manifest><item id=\"c1\" href=\"one.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"c2\" href=\"two.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>"),
-            ("OEBPS/one.xhtml", one.as_str()),
-            ("OEBPS/two.xhtml", two.as_str()),
+            ("OEBPS/content.opf", package.as_str()),
         ] {
             zip.start_file(name, options).unwrap();
             zip.write_all(contents.as_bytes()).unwrap();
+        }
+        for number in 1..=chapters {
+            zip.start_file(format!("OEBPS/{number}.xhtml"), options).unwrap();
+            zip.write_all(chapter(number).as_bytes()).unwrap();
         }
         zip.finish().unwrap();
     }
@@ -623,7 +630,7 @@ mod flow {
 
     async fn flow_book(fake: Arc<Fake>) -> (TempDir, Db, TestApp) {
         let directory = TempDir::new().unwrap();
-        write_book(directory.path());
+        write_book(directory.path(), 2);
         let db = Db::init(directory.path()).unwrap();
         let secrets = Secrets::init_in_memory().unwrap();
         let base = fake_model(Arc::clone(&fake)).await;

@@ -39,6 +39,8 @@
 //! refused key, no balance) stops a job.
 //!
 //! A book leaves the ledger once everything is done and it has been opened.
+//!
+//! Chapters asked for by range are kept apart from the ledger, in `chapters`.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -57,6 +59,8 @@ use crate::commands::{sentence_gloss, weave};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
+
+pub mod chapters;
 
 /// The one setting the ledger lives in.
 const LEDGER_KEY: &str = "shelf_auto_status";
@@ -889,6 +893,9 @@ fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>
             entry.gaps_checked = false;
         }
     })?;
+    for book_id in &existing {
+        chapters::take_over(db, book_id)?;
+    }
     Ok(existing)
 }
 
@@ -939,6 +946,11 @@ pub fn retry_shelf_auto_status(
         }
         followed
     })?;
+    for book_id in &book_ids {
+        if chapters::try_again(&db, book_id)? && !followed.contains(book_id) {
+            push(&app, book_id.clone());
+        }
+    }
     for book_id in followed {
         let difficulty_failed = db
             .reader()
@@ -1079,6 +1091,10 @@ pub fn resume<R: Runtime>(app: AppHandle<R>) {
             on_index_ready(&app, &db, &status.book_id);
         }
     }
+    match chapters::unfinished(&db) {
+        Ok(books) => books.into_iter().for_each(|book_id| push(&app, book_id)),
+        Err(error) => log::warn!("shelf auto status: could not read the chapters: {error}"),
+    }
 }
 
 /// The book's text may have been indexed anew: what went with the old index
@@ -1157,9 +1173,10 @@ fn next_try(db: &Db, book_id: &str, now: i64) -> Option<i64> {
     if !matches!(on_shelf, Ok(true)) {
         return None;
     }
-    let entry = read_ledger(&conn).remove(book_id)?;
+    let entry = read_ledger(&conn).remove(book_id).unwrap_or_default();
     let waiting = entry.retry.iter().filter(|(job, _)| entry.wants(&conn, job));
-    let at = waiting.map(|(_, retry)| retry.at).min()?;
+    let chapters = chapters::next_try(&conn, book_id);
+    let at = waiting.map(|(_, retry)| retry.at).chain(chapters).min()?;
     Some(at.clamp(now + RETRY_WAITS_MS[0], now + BUSY_WAIT_MS))
 }
 
@@ -1313,11 +1330,7 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
             |_| Ok(()),
         )
         .optional()?
-        .map(|()| {
-            read_ledger(&db.reader())
-                .remove(book_id)
-                .unwrap_or_default()
-        })
+        .map(|()| read_ledger(&db.reader()).remove(book_id))
     else {
         return Ok(Ran::Finished);
     };
@@ -1334,6 +1347,7 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         index::IndexStatus::Ready => {}
         index::IndexStatus::Building | index::IndexStatus::Missing => return Ok(Ran::NotReady),
         index::IndexStatus::Unsupported | index::IndexStatus::Failed => {
+            chapters::cannot_be_read(&db, book_id)?;
             update_ledger(&db, |ledger| {
                 if let Some(entry) = ledger.get_mut(book_id) {
                     entry.skip_unfinished(if entry.whole_book {
@@ -1347,7 +1361,12 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         }
     }
 
-    let entry = reopen_gaps(&db, book_id, entry)?;
+    // Chapters asked for and nothing else: such a book is not in the ledger,
+    // and gets none of what the switches give a followed one.
+    if entry.is_none() && chapters::noted(&db, book_id)? {
+        return Ok(Ran::Finished);
+    }
+    let entry = reopen_gaps(&db, book_id, entry.unwrap_or_default())?;
     reopen_relations(&db, book_id)?;
 
     if entry.whole_book {
@@ -1663,6 +1682,33 @@ fn in_all(gaps: &[(i64, i64)]) -> (i64, i64) {
         .fold((0, 0), |all, gap| (all.0 + gap.0, all.1 + gap.1))
 }
 
+/// Has `job` answer what one section is missing.
+#[allow(clippy::too_many_arguments)]
+async fn fill_aid<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    calls: &CallFailures,
+    book_id: &str,
+    job: &str,
+    section: i64,
+    chunks: &[PreglossChunk],
+    hint: &[String],
+) -> Filled {
+    let outcome = if job == weave::JOB_ID {
+        weave::fill_chunks(app, db, secrets, calls, book_id, section, chunks, hint).await
+    } else if job == pregloss::JOB_ID {
+        pregloss::fill_chunks(app, db, secrets, calls, book_id, section, chunks).await
+    } else {
+        sentence_gloss::fill_chunks(app, db, secrets, calls, book_id, section, chunks).await
+    };
+    outcome.unwrap_or_else(|error| Filled {
+        fits: true,
+        halt: false,
+        error: Some(error),
+    })
+}
+
 /// The reading aids, section by section through the whole book.
 async fn run_reading_aids<R: Runtime>(
     app: &AppHandle<R>,
@@ -1782,18 +1828,8 @@ async fn run_reading_aids<R: Runtime>(
             let (section, chunks) = part;
             let had_gaps = in_all(&aid_gaps(db, book_id, job, std::slice::from_ref(part))?).0 > 0;
             let settings = answer_settings(db, job);
-            let outcome = if job == weave::JOB_ID {
-                weave::fill_chunks(app, db, secrets, &calls, book_id, *section, chunks, &hint).await
-            } else if job == pregloss::JOB_ID {
-                pregloss::fill_chunks(app, db, secrets, &calls, book_id, *section, chunks).await
-            } else {
-                sentence_gloss::fill_chunks(app, db, secrets, &calls, book_id, *section, chunks).await
-            };
-            let outcome = outcome.unwrap_or_else(|error| Filled {
-                fits: true,
-                halt: false,
-                error: Some(error),
-            });
+            let outcome =
+                fill_aid(app, db, secrets, &calls, book_id, job, *section, chunks, &hint).await;
             applied |= outcome.fits;
             // Answers written while the reader changed the settings they go by
             // are filed under the old ones: not a gap this pass left.

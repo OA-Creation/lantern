@@ -182,7 +182,7 @@ The router's pages, generated from `src/App.tsx`:
 | `coverage/` | Tests for book coverage (the command is `coverage.rs`) |
 | `level_observation/` | Tests for level observation (the command is `level_observation.rs`) |
 | `ocr/` | Scanned-PDF OCR: package, jobs, backends |
-| `shelf_auto_status/` | Tests for the shelf status line's runner and ledger (the command is `shelf_auto_status.rs`) |
+| `shelf_auto_status/` | `chapters.rs`: preparing chosen chapters of a book. Tests for the shelf status line's runner and ledger (the command is `shelf_auto_status.rs`) |
 <!-- /map -->
 
 <!-- map: src-tauri/src/sync (dirs, *.rs) -->
