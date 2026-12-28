@@ -36,10 +36,10 @@ class BookIntakePluginTest {
     return BookIntakePlugin(activity)
   }
 
-  private fun openIntent(): Intent {
+  private fun openIntent(authority: String = "media"): Intent {
     val uri = mock(Uri::class.java)
     `when`(uri.scheme).thenReturn("content")
-    `when`(uri.authority).thenReturn("media")
+    `when`(uri.authority).thenReturn(authority)
     return mock(Intent::class.java).apply {
       `when`(action).thenReturn(Intent.ACTION_VIEW)
       `when`(data).thenReturn(uri)
@@ -57,9 +57,31 @@ class BookIntakePluginTest {
   @Test fun bookOpenedBeforeRustListensIsDeliveredOnceItDoes() {
     val intent = openIntent()
     val plugin = plugin()
-    plugin.onNewIntent(intent)
+    BookIntakeIntents.offer(intent)
     plugin.setOpenHandler(invoke)
     verifyDeliveredOnce(intent)
+  }
+
+  @Test fun booksOpenedBeforeThePluginExistsAreAllDelivered() {
+    val first = openIntent()
+    val second = openIntent()
+    BookIntakeIntents.offer(first)
+    BookIntakeIntents.offer(second)
+    plugin().setOpenHandler(invoke)
+    verifyDeliveredOnce(first)
+    verify(second).data
+  }
+
+  @Test fun providerNamesAreComparedExactly() {
+    plugin().setOpenHandler(invoke)
+    val own = listOf("com.klaragraff.lantern.fileprovider", "10@com.klaragraff.lantern.fileprovider")
+      .map { openIntent(it) }
+    own.forEach { BookIntakeIntents.offer(it) }
+    own.forEach { verify(it).data }
+    verify(channel, after(500).never()).send(any(JSObject::class.java) ?: JSObject())
+    val other = openIntent("10@media")
+    BookIntakeIntents.offer(other)
+    verifyDeliveredOnce(other)
   }
 
   @Test fun activityRecreatedBeforeRustListensLosesNoBook() {

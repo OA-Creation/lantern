@@ -24,20 +24,24 @@ import app.tauri.plugin.Plugin
 import java.io.File
 import java.util.UUID
 
+private const val LOG_TAG = "book-intake"
+
 /**
  * Books other apps opened in Lantern, queued per process. MainActivity offers
- * every fresh intent here (first launch, and a new activity in a process that
- * outlived its previous one); the plugin's `onNewIntent` covers the running
- * activity. The plugin drains it once Rust is listening, and keeps listening
- * for the life of the process: Tauri creates the plugin once, with the first
- * activity, and Rust registers once, so nothing would take over from it when
- * Android recreates the activity.
+ * every fresh intent here: the one that created it, and every `onNewIntent`,
+ * which can come before the plugin exists. The plugin drains it once Rust is
+ * listening, and keeps listening for the life of the process: Tauri creates the
+ * plugin once, with the first activity, and Rust registers once, so nothing
+ * would take over from it when Android recreates the activity.
  */
 object BookIntakeIntents {
   private val queue = mutableListOf<Intent>()
   private var listener: (() -> Unit)? = null
 
-  /** From `MainActivity.onCreate`, only when it was not restored from saved state. */
+  /**
+   * From `MainActivity`: `onNewIntent`, and `onCreate` only when it was not
+   * restored from saved state.
+   */
   fun offer(intent: Intent?) {
     if (intent == null) return
     // Reopened from Recents, the activity gets its original intent again;
@@ -48,6 +52,9 @@ object BookIntakeIntents {
       queue.add(intent)
       listener
     }
+    // Logged on arrival, so a request that got lost and a file that could not
+    // be read look different.
+    Log.i(LOG_TAG, "open with: a request arrived, listening=${notify != null}")
     notify?.invoke()
   }
 
@@ -84,10 +91,6 @@ class ShareFileArgs {
  */
 @TauriPlugin
 class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
-  private val lock = Any()
-  private var handler: Channel? = null
-  private val pending = mutableListOf<Uri>()
-
   init {
     // Copies left by an earlier process that died mid-import. Nothing has been
     // copied yet in this one: the plugin is created before any command runs.
@@ -216,8 +219,8 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
 
   /**
    * Rust calls this once at startup with a channel. Books opened before that
-   * (the launch intent) and after it (`onNewIntent`) are copied and sent down
-   * the channel; Rust imports them like a drop on the desktop window.
+   * and after it are copied and sent down the channel; Rust imports them like
+   * a drop on the desktop window.
    *
    * [activity] may be destroyed by now (Android recreated it during startup).
    * That is no reason to refuse: what this plugin does with it to receive a
@@ -225,43 +228,15 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
    */
   @Command
   fun setOpenHandler(invoke: Invoke) {
-    val args = invoke.parseArgs(OpenHandlerArgs::class.java)
-    synchronized(lock) { handler = args.handler }
+    val channel = invoke.parseArgs(OpenHandlerArgs::class.java).handler
     invoke.resolve()
-    BookIntakeIntents.listen(::takeOffered)
-    takeOffered()
-    // Books that came through `onNewIntent` while there was no handler yet.
-    deliverPending()
+    BookIntakeIntents.listen { deliverOffered(channel) }
+    deliverOffered(channel)
   }
 
-  private fun takeOffered() {
+  private fun deliverOffered(channel: Channel) {
     val uris = BookIntakeIntents.drain().flatMap { urisOf(it) }
-    offered(uris)
-  }
-
-  override fun onNewIntent(intent: Intent) {
-    offered(urisOf(intent))
-  }
-
-  /** Logged on arrival, so a request that got lost and a file that could not be read look different. */
-  private fun offered(uris: List<Uri>) {
     if (uris.isEmpty()) return
-    val listening = synchronized(lock) {
-      pending.addAll(uris)
-      handler != null
-    }
-    Log.i(LOG_TAG, "open with: ${uris.size} file(s) arrived, listening=$listening")
-    deliverPending()
-  }
-
-  private fun deliverPending() {
-    val (channel, uris) = synchronized(lock) {
-      val channel = handler ?: return
-      if (pending.isEmpty()) return
-      val uris = pending.toList()
-      pending.clear()
-      channel to uris
-    }
     Thread {
       try {
         channel.send(copyAll(uris))
@@ -296,7 +271,8 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
     // own private files on that app's behalf.
     return out.filter {
       it.scheme == ContentResolver.SCHEME_CONTENT &&
-        it.authority?.startsWith(activity.packageName) != true
+        // The provider's own name follows the last "@", as Android reads it.
+        it.authority?.substringAfterLast('@')?.startsWith(activity.packageName) != true
     }
   }
 
@@ -384,7 +360,6 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
 
   companion object {
     @Volatile private var swept = false
-    private const val LOG_TAG = "book-intake"
     /** Exports waiting for the share sheet, under `cacheDir`. */
     private const val EXPORT_DIR = "transfer-out"
     /** Mobile's IMPORTABLE_BOOK_EXTENSIONS (src-tauri/src/commands/books/mod.rs). */

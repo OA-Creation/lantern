@@ -12,12 +12,12 @@ first.
     `application/octet-stream`) and a MIME filter greys out books that open
     fine; Rust filters by extension and reports the rest as `UNSUPPORTED_FORMAT`.
   - `setOpenHandler(channel)`: Rust registers once the library is open.
-    `MainActivity.onCreate` offers its intent to `BookIntakeIntents` (a
-    per-process queue) unless the activity was restored from saved state or
-    reopened from Recents, so a book is neither lost when a new activity starts
-    in a live process nor imported twice after the process was killed. Those,
-    and every `onNewIntent` with `VIEW` / `SEND` / `SEND_MULTIPLE`, are copied
-    and sent down the channel. Tauri creates the plugin once per process, with
+    `MainActivity` offers its first intent and every `onNewIntent` to
+    `BookIntakeIntents`, a per-process queue that exists before the plugin does.
+    Not the first intent of an activity restored from saved state or reopened
+    from Recents. So a book is neither lost while the app starts nor imported
+    twice after the process was killed. `VIEW` / `SEND` / `SEND_MULTIPLE` are
+    copied and sent down the channel. Tauri creates the plugin once per process, with
     the first activity, and Rust registers once, so both outlive that activity:
     Android may recreate it at any time, even before Rust registers, and
     nothing would register again.
@@ -52,8 +52,8 @@ first.
 ## When a book does not arrive
 
 Release builds log each step, with counts and the kind of error only, never a
-file's name or address. Logcat, tag `book-intake`: `open with: N file(s)
-arrived, listening=…` (missing: the request never reached the plugin), `could
+file's name or address. Logcat, tag `book-intake`: `open with: a request
+arrived, listening=…` (missing: it never reached Lantern), `could
 not read a file: <exception>` and `handed to the importer`. `lantern.log`:
 `book intake: received N file(s), M unreadable`.
 
@@ -66,4 +66,5 @@ not read a file: <exception>` and `handed to the importer`. `lantern.log`:
   (`.github/actions/test-assets`), with screenshots.
 - Emulator (`android-smoke.yml`): `scripts/android-smoke-restart.sh` opens a
   book five times while the font size keeps changing, which makes Android
-  restart the starting screen.
+  restart the starting screen, then five times with a second book right behind
+  the first.
