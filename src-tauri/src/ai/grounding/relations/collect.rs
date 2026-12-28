@@ -464,6 +464,9 @@ pub(super) async fn sum_up(
 }
 
 /// The passages, then whose names they print, then what later chapters change.
+/// The last is sent with `judge`, which lets the model think: it weighs a whole
+/// chapter against up to 40 notes. Told not to think, Haiku thought aloud in 17
+/// of 36 answers instead, and named changes that the chapter does not make.
 async fn all_steps<F, Fut>(
     db: &Db,
     book_id: &str,
@@ -471,6 +474,7 @@ async fn all_steps<F, Fut>(
     parallel: usize,
     saved: impl Fn(),
     ask: F,
+    judge: F,
 ) -> AppResult<Outcome>
 where
     F: Fn(Vec<ChatMessage>) -> Fut,
@@ -482,7 +486,7 @@ where
         outcome.add(names.unwrap_or_else(Outcome::broken));
     }
     if !outcome.stopped {
-        let changes = follow_changes(db, book_id, parallel, &saved, &ask).await;
+        let changes = follow_changes(db, book_id, parallel, &saved, &judge).await;
         outcome.add(changes.unwrap_or_else(Outcome::broken));
     }
     Ok(outcome)
@@ -532,29 +536,36 @@ pub(crate) async fn collect<R: Runtime>(
         crate::commands::auto_analysis::is_enabled(&conn, JOB_ID) && wanted(&conn)
     };
     let wanted = &wanted;
-    let ask = |messages: Vec<ChatMessage>| async move {
-        if !wanted() {
-            return Err(AppError::Other("AI_REQUEST_CANCELLED".to_string()));
+    let ask = |purpose: AiRequestPurpose| {
+        move |messages: Vec<ChatMessage>| async move {
+            if !wanted() {
+                return Err(AppError::Other("AI_REQUEST_CANCELLED".to_string()));
+            }
+            router::complete_with_failover_cached(
+                app,
+                db,
+                secrets,
+                &messages,
+                Some(MAX_OUTPUT_TOKENS),
+                purpose,
+                AiRetryMode::Automatic,
+                None,
+                None,
+                origin,
+                JOB_ID,
+                PromptCacheMode::SystemOnly,
+                None,
+            )
+            .await
+            .map(|completion| completion.text)
         }
-        router::complete_with_failover_cached(
-            app,
-            db,
-            secrets,
-            &messages,
-            Some(MAX_OUTPUT_TOKENS),
-            AiRequestPurpose::BackgroundUtility,
-            AiRetryMode::Automatic,
-            None,
-            None,
-            origin,
-            JOB_ID,
-            PromptCacheMode::SystemOnly,
-            None,
-        )
-        .await
-        .map(|completion| completion.text)
     };
-    while_wanted(all_steps(db, book_id, run, parallel, saved, ask), wanted).await
+    let (quick, judge) = (
+        ask(AiRequestPurpose::BackgroundUtility),
+        ask(AiRequestPurpose::BackgroundAnalysis),
+    );
+    let run = all_steps(db, book_id, run, parallel, saved, quick, judge);
+    while_wanted(run, wanted).await
 }
 
 #[cfg(test)]
