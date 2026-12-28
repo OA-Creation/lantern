@@ -261,6 +261,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (107, include_str!("../migrations/107_passage_names.sql")),
     (108, include_str!("../migrations/108_passage_name_sort.sql")),
+    (109, include_str!("../migrations/109_ai_notes_files.sql")),
 ];
 
 fn register_sqlite_vec() {
@@ -996,6 +997,7 @@ impl Db {
                 }
                 101 => tx.column_exists(None, "books", "source_quality")?,
                 108 => tx.column_exists(None, "book_passage_names", "sort")?,
+                109 => tx.column_exists(None, "sentence_gloss_cache", "from_sync")?,
                 _ => false,
             };
             if let Err(error) = tx.execute_batch(if already_applied { "" } else { sql }) {
@@ -2255,6 +2257,67 @@ mod tests {
                 .unwrap();
         }
         assert!(rows(&older).is_empty());
+    }
+
+    /// Migration 109 on a library of 4.4.1 (schema 108): every table that was
+    /// there keeps every row and value, the notes made so far are marked for
+    /// sharing, and 4.4.1 can still open the library and write notes.
+    #[test]
+    fn test_migration_109_keeps_a_4_4_1_library() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        let conn = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&conn, 108).unwrap();
+        let note = "(book_id, section_index, chunk_hash, prompt_version, chunk_char_start, items_json, created_at)";
+        conn.execute_batch(&format!(
+            "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES ('b1','T','A','books/b1.epub','reading',42,1,1), ('b2','U','B','books/b2.epub','unread',0,1,1);
+             INSERT INTO pregloss_cache {note} VALUES ('b1',0,'h',1,NULL,'[]',5), ('b1',1,'en:h',1,9,'[{{}}]',6);
+             INSERT INTO sentence_gloss_cache {note} VALUES ('b1',0,'h',1,0,'[]',7);
+             INSERT INTO weave_cache {note} VALUES ('b2',0,'h',1,0,'[]',8);
+             INSERT INTO _tombstones (entity, id, ts) VALUES ('book','gone',3);"
+        ))
+        .unwrap();
+        let strings = |conn: &Connection, sql: &str| -> Vec<String> {
+            let mut statement = conn.prepare(sql).unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let tables = strings(
+            &conn,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'schema_version'
+               AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'sqlite_%'",
+        );
+        // Each old table's rows, over the columns it had.
+        let selects: Vec<String> = tables
+            .iter()
+            .map(|table| {
+                let columns = strings(&conn, &format!("SELECT quote(name) FROM pragma_table_info('{table}')"));
+                let columns = columns.iter().map(|c| format!("quote({})", c.replace('\'', "\""))).collect::<Vec<_>>();
+                format!("SELECT {} FROM \"{table}\" ORDER BY 1", columns.join(" || ',' || "))
+            })
+            .collect();
+        let dump = |conn: &Connection| selects.iter().map(|sql| strings(conn, sql)).collect::<Vec<_>>();
+        let before = dump(&conn);
+        assert!(before.iter().any(|rows| !rows.is_empty()));
+
+        Db::run_migrations_on(&conn).unwrap();
+        // A second run, as after a rewound watermark.
+        conn.execute("UPDATE schema_version SET version = 108", []).unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        assert_eq!(dump(&conn), before);
+        assert_eq!(strings(&conn, "SELECT book_id || changed || published FROM ai_notes_own"), ["b110"]);
+        drop(conn);
+
+        let older = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&older, 108).unwrap();
+        older
+            .execute_batch(&format!(
+                "INSERT INTO pregloss_cache {note} VALUES ('b2',0,'h',1,0,'[]',9);
+                 DELETE FROM sentence_gloss_cache WHERE book_id = 'b1';"
+            ))
+            .unwrap();
+        assert_eq!(strings(&older, "SELECT book_id || changed FROM ai_notes_own ORDER BY 1"), ["b11", "b21"]);
     }
 
     /// Migration 106: which keyless services are taken to have had a key, and

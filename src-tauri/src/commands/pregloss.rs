@@ -50,8 +50,8 @@ const MAX_OUTPUT_TOKENS: u32 = 8_000;
 /// little slack, then drop rather than truncate mid-word.
 const MAX_GLOSS_CHARS: usize = 12;
 /// The English gloss is asked for in at most four words.
-const MAX_ENGLISH_GLOSS_CHARS: usize = 32;
-const MAX_QUOTE_CHARS: usize = 60;
+pub(crate) const MAX_ENGLISH_GLOSS_CHARS: usize = 32;
+pub(crate) const MAX_QUOTE_CHARS: usize = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreglossChunk {
@@ -422,7 +422,7 @@ fn store(
            (book_id, section_index, chunk_hash, prompt_version, chunk_char_start, items_json, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(book_id, section_index, chunk_hash, prompt_version)
-         DO UPDATE SET items_json = ?6, chunk_char_start = ?5, created_at = ?7",
+         DO UPDATE SET items_json = ?6, chunk_char_start = ?5, created_at = ?7, from_sync = 0",
         params![
             book_id,
             section_index,
