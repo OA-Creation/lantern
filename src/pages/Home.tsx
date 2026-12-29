@@ -24,6 +24,8 @@ import NavRail from "../components/NavRail";
 import TabBar from "../components/TabBar";
 import PhoneDrawer from "../components/PhoneDrawer";
 import ShelfChips from "../components/ShelfChips";
+import { useDriveImport } from "./home/useDriveImport";
+import type { DriveOutcome } from "../components/library-drive-browser";
 import HomeDashboard from "./home/HomeDashboard";
 import Toast from "../components/ui/Toast";
 import { ACTIVE_FILTER_SESSION_KEY, isShelfFilter, listenForLibraryActions, workspaceOf } from "../components/library-actions";
@@ -775,6 +777,25 @@ export default function Home() {
     }
   }, [importing, refresh, refreshCounts, showOnShelf, queueReplaceCandidates, t]);
 
+  // What a book taken from the drive came to, told the way the picker's is.
+  // `shown`: its row in the browser already says it.
+  const handleDriveOutcome = useCallback(({ result, errorKey, name }: DriveOutcome, shown: boolean) => {
+    if (result && result.imported.length > 0) {
+      refresh();
+      refreshCounts();
+    }
+    queueReplaceCandidates(result?.replace_candidates);
+    if (shown) {
+      // The card may have been dimmed for want of this file.
+      if (result && result.on_shelf.length > 0) refresh();
+      return;
+    }
+    if (errorKey) setImportError(t(errorKey, { name }));
+    showOnShelf(result?.on_shelf ?? []);
+  }, [refresh, refreshCounts, showOnShelf, queueReplaceCandidates, t]);
+  const driveImport = useDriveImport({ importFiles: handleImport, onOutcome: handleDriveOutcome, isNarrow });
+  const { startImport } = driveImport;
+
   const handleOpenReview = useCallback(() => {
     setVocabInitialView("review");
     setVocabFocusWord(undefined);
@@ -914,8 +935,8 @@ export default function Home() {
 
   // The command palette's requests (see `library-actions.ts`). Through a ref so
   // the listener is registered once and still calls this render's import.
-  const handleImportRef = useRef(handleImport);
-  useEffect(() => { handleImportRef.current = handleImport; });
+  const startImportRef = useRef(startImport);
+  useEffect(() => { startImportRef.current = startImport; });
   useEffect(() => listenForLibraryActions((action) => {
     switch (action.type) {
       case "filter": handleFilterChange(action.filter); break;
@@ -929,7 +950,7 @@ export default function Home() {
         setVocabFocusWord(undefined);
         setActiveFilter("vocab");
         break;
-      case "import": void handleImportRef.current(); break;
+      case "import": startImportRef.current(); break;
     }
   }), [handleFilterChange]);
 
@@ -1030,7 +1051,7 @@ export default function Home() {
     <div className="flex min-w-0 flex-col">
       <button
         type="button"
-        onClick={handleImport}
+        onClick={startImport}
         className="flex aspect-[3/4] w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border-[1.5px] border-dashed border-text-muted/40 px-4 text-center text-caption font-medium text-text-muted transition-colors duration-[var(--motion-instant)] hover:border-accent hover:text-accent-text"
       >
         <Upload size={20} />
@@ -1074,12 +1095,12 @@ export default function Home() {
       {libraryEmpty && (
         <>
           {isNarrow ? (
-            <Button variant="primary" size="md" onClick={handleImport}>
+            <Button variant="primary" size="md" onClick={startImport}>
               <Plus size={16} />
               {t("home.importBook")}
             </Button>
           ) : (
-            <Button variant="secondary" size="md" onClick={handleImport}>
+            <Button variant="secondary" size="md" onClick={startImport}>
               {t("home.chooseFile")}
             </Button>
           )}
@@ -1111,7 +1132,7 @@ export default function Home() {
   const importFooter = (
     <div className="shrink-0 mx-page mb-page flex flex-col items-center gap-1.5">
       <button
-        onClick={handleImport}
+        onClick={startImport}
         className="w-full rounded-lg border border-dashed border-text-muted/40 py-4 flex items-center justify-center gap-2 text-callout text-text-secondary hover:border-accent hover:text-accent-text transition-colors cursor-pointer"
       >
         <Upload size={16} />
@@ -1157,7 +1178,9 @@ export default function Home() {
               dueForReviewCount={dueForReviewCount}
               refreshKey={dashboardKey}
               deferRefresh={deferMountRefresh}
-              onImport={handleImport}
+              onImport={startImport}
+              importMenu={driveImport.nativeMenu}
+              onImportFrom={driveImport.importFrom}
               onReview={handleOpenReview}
               onOpenFilter={handleFilterChange}
             />
@@ -1295,6 +1318,8 @@ export default function Home() {
       <Presence>{onShelfNotice && (
         <Toast>{onShelfNotice}</Toast>
       )}</Presence>
+
+      {driveImport.elements}
 
       <Presence>{replaceQueue[0] && (
         <ReplaceBookDialog

@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type ReactNode,
   type RefObject,
 } from "react";
 import { pushKeyLayer } from "../layer-stack";
@@ -41,6 +42,8 @@ export interface OptionMenuItem {
   group?: string;
   /** Second, muted line under the label. Makes the row taller — see OPTION_HEIGHT_DESCRIBED. */
   description?: string;
+  /** Drawn before the label, at 16. */
+  icon?: ReactNode;
 }
 
 interface OptionMenuProps {
@@ -223,6 +226,7 @@ export default function OptionMenu({ anchorRef, items, value, onSelect, onClose,
                 isActive ? "bg-accent-bg text-accent-text" : "text-text-primary hover:bg-bg-input"
               }`}
             >
+              {item.icon}
               <span className="min-w-0 flex-1 text-left">
                 <span className="block truncate" title={item.label}>{item.label}</span>
                 {item.description && (
