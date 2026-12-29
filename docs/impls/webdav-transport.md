@@ -131,6 +131,15 @@ nothing to the drive, and keeps the account before when it fails or when a later
 overtook it. Errors are `LIBRARY_DRIVE_<CODE>`, without address, path or the server's words.
 No screen uses the commands yet.
 
+A download goes to `library-drive-tmp/<random>/` in the local data folder, then through the
+import a picked file takes, and is deleted however that went (at the next launch after a
+kill). A cut one goes on from where it stopped. The local name is made safe for every
+system, never used as the server gave it. A reply of another size than listed, or a web page
+under a book's name (a sign-in, an expired link), is refused before the import. The version
+and content hash of each imported file are kept under `library_drive.seen`, which goes with
+the account; a listing marks a file whose version is unchanged and whose content is on the
+shelf.
+
 - **It cannot write.** The store is private to it, and it offers list, stat and download only.
 - Paths are relative to the address the user typed; `.`, `..` and empty segments are refused.
 - **Redirected downloads are followed** (`follow_redirects`, at most 5): many servers answer a

@@ -620,6 +620,7 @@ pub fn run() {
             app.manage(commands::transfer::PendingImport::default());
             app.manage(commands::books::OpenRequest::default());
             app.manage(commands::remote_sync::RemoteSyncState::default());
+            commands::library_drive::clean_up(&local_dir);
             app.manage(commands::library_drive::LibraryDriveState::default());
             app.manage(sync::activity::SyncActivity::default());
             // iOS: the cloud-drive runner hears of going to the back and
@@ -1184,6 +1185,8 @@ pub fn run() {
             commands::library_drive::library_drive_connect,
             commands::library_drive::library_drive_disconnect,
             commands::library_drive::library_drive_list,
+            commands::library_drive::library_drive_download,
+            commands::library_drive::library_drive_cancel,
             commands::remote_sync::remote_sync_status,
             commands::remote_sync::remote_sync_test,
             commands::remote_sync::remote_sync_enable,
