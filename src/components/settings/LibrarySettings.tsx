@@ -3,13 +3,15 @@ import BookSourcesSettings from "./BookSourcesSettings";
 import LibrarySyncSettings from "./LibrarySyncSettings";
 import CloudDriveSyncSettings from "./CloudDriveSyncSettings";
 import LibraryBackupSection from "./LibraryBackupSection";
+import LibraryDriveSettings from "./LibraryDriveSettings";
 import AiConfigSyncSection from "./AiConfigSyncSection";
 import { SyncStatusSettingsBlock } from "../SyncStatus";
+import { libraryDriveOffered } from "../library-drive";
 import { platform } from "../../services/platform";
 import type { SettingsProps } from "./types";
 
 /**
- * 书库与同步 — where books come from, then two blocks: 「同步」 keeps this
+ * 书库与同步 — where books come from (websites, a WebDAV drive), then two blocks: 「同步」 keeps this
  * device the same as the others (iCloud, a cloud drive, the AI services with
  * them), 「备份」 keeps a copy or moves the library as a file. Each channel this
  * platform offers has its own switch (macOS and iOS: both; Windows: the drive).
@@ -21,6 +23,7 @@ export default function LibrarySettings(props: SettingsProps) {
     <div>
       <h3 className="mb-1 text-callout font-semibold text-text-primary">{t("settings.library.sourcesGroupHeader")}</h3>
       <BookSourcesSettings {...props} />
+      {libraryDriveOffered() && <LibraryDriveSettings />}
 
       {/* One switch per channel this platform offers. On an Apple device
           both show, iCloud first; Windows has the cloud drive alone
