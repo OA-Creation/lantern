@@ -129,7 +129,10 @@ in `secrets.db` (`library_drive.account`), so it is replaced and removed in one 
 never synced or backed up, and a reset removes it. Connecting lists the address once, writes
 nothing to the drive, and keeps the account before when it fails or when a later change
 overtook it. Errors are `LIBRARY_DRIVE_<CODE>`, without address, path or the server's words.
-No screen uses the commands yet.
+The account is set in 设置 › 书库与同步 (`LibraryDriveSettings.tsx`): a password typed again
+to change the address, and the unencrypted warning on screen before an `http://` address can
+be used. The screens stay hidden until `LIBRARY_DRIVE_READY` in `components/library-drive.ts`
+is turned on; localStorage `lantern:library-drive-preview` = `1` shows them for a test.
 
 A download goes to `library-drive-tmp/<random>/` in the local data folder, then through the
 import a picked file takes, and is deleted however that went (at the next launch after a

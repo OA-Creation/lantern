@@ -1559,6 +1559,22 @@ export const FIXTURES: Record<string, Fixture> = {
       },
     };
   },
+  /**
+   * 网盘书库. The screens show with localStorage `lantern:library-drive-preview`
+   * = 1; `?drive=ok` is connected, `?drive-error=AUTH` fails every attempt with
+   * that code, `?drive-error=wait` never answers.
+   */
+  library_drive_status: () =>
+    new URLSearchParams(location.search).get("drive") === "ok"
+      ? { server_url: "http://192.168.1.20:5244/dav", username: "reader", plain_http_accepted: true }
+      : null,
+  library_drive_connect: () => {
+    const code = new URLSearchParams(location.search).get("drive-error");
+    if (code === "wait") return new Promise(() => {});
+    if (code) throw new Error(`LIBRARY_DRIVE_${code}`);
+    return null;
+  },
+  library_drive_disconnect: () => null,
   remote_sync_test: () => null,
   remote_sync_enable: () => null,
   remote_sync_disable: () => null,
