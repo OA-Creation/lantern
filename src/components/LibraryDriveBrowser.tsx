@@ -9,6 +9,7 @@ import GlassCircleButton from "./ui/GlassCircleButton";
 import LoadMoreSentinel from "./ui/LoadMoreSentinel";
 import LoadingNote from "./ui/LoadingNote";
 import ProgressBar from "./ui/ProgressBar";
+import { useCellularDownloadConsent } from "../hooks/useCellularDownloadConsent";
 import { useRenderLimit } from "../hooks/useRenderLimit";
 import { driveFileSize, driveProgress, type LibraryDriveAccount } from "./library-drive";
 import {
@@ -39,6 +40,7 @@ export default function LibraryDriveBrowser({ open, account, onClose, phone }: P
   const { t } = useTranslation();
   const state = useDriveBrowser();
   const { folder } = state;
+  const { dialog: consentDialog, requestConsent } = useCellularDownloadConsent();
   const [search, setSearch] = useState({ folder, query: "" });
   // What was typed belongs to the folder it was typed in.
   const query = search.folder === folder ? search.query : "";
@@ -78,6 +80,7 @@ export default function LibraryDriveBrowser({ open, account, onClose, phone }: P
       state={state}
       query={query}
       phone={phone}
+      onAdd={(path) => void driveBrowser.add(path, requestConsent)}
       onOpenSettings={() => {
         onClose();
         openSettings("library");
@@ -86,7 +89,9 @@ export default function LibraryDriveBrowser({ open, account, onClose, phone }: P
   );
 
   if (phone) {
+    // The question is the system's own alert on an iPhone, over the sheet.
     return (
+      <>
       <BottomSheet open={open} onClose={onClose} detents initialDetent="full" scroll={false}>
         <div className="flex min-h-0 flex-1 flex-col px-4">
           <div className="mb-3 flex shrink-0 items-center gap-2">
@@ -108,9 +113,12 @@ export default function LibraryDriveBrowser({ open, account, onClose, phone }: P
           <div className="mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain">{list}</div>
         </div>
       </BottomSheet>
+      {consentDialog}
+      </>
     );
   }
   return (
+    <>
     <Dialog
       open={open}
       onClose={onClose}
@@ -125,6 +133,8 @@ export default function LibraryDriveBrowser({ open, account, onClose, phone }: P
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">{list}</div>
     </Dialog>
+    {consentDialog}
+    </>
   );
 }
 
@@ -151,10 +161,11 @@ function Path({ folder }: { folder: string }) {
   );
 }
 
-function FolderContent({ state, query, phone, onOpenSettings }: {
+function FolderContent({ state, query, phone, onAdd, onOpenSettings }: {
   state: DriveBrowserState;
   query: string;
   phone: boolean;
+  onAdd: (path: string) => void;
   onOpenSettings: () => void;
 }) {
   const { t } = useTranslation();
@@ -194,7 +205,7 @@ function FolderContent({ state, query, phone, onOpenSettings }: {
               <ChevronRight size={16} className="shrink-0 text-text-muted" />
             </button>
           ) : (
-            <BookRow item={item} state={state} phone={phone} />
+            <BookRow item={item} state={state} phone={phone} onAdd={onAdd} />
           )}
         </li>
       ))}
@@ -206,7 +217,12 @@ function FolderContent({ state, query, phone, onOpenSettings }: {
 const rowHeight = (phone: boolean) => (phone ? "min-h-14 py-2" : "min-h-12 py-1.5");
 const nameSize = (phone: boolean) => (phone ? "text-callout" : "text-body");
 
-function BookRow({ item, state, phone }: { item: DriveItem; state: DriveBrowserState; phone: boolean }) {
+function BookRow({ item, state, phone, onAdd }: {
+  item: DriveItem;
+  state: DriveBrowserState;
+  phone: boolean;
+  onAdd: (path: string) => void;
+}) {
   const { t } = useTranslation();
   const download = state.download?.path === item.path ? state.download : null;
   const failed = state.failed?.path === item.path ? state.failed : null;
@@ -251,7 +267,7 @@ function BookRow({ item, state, phone }: { item: DriveItem; state: DriveBrowserS
           variant="secondary"
           size="sm"
           disabled={state.download !== null}
-          onClick={() => void driveBrowser.add(item.path)}
+          onClick={() => onAdd(item.path)}
         >
           {t(failed ? "libraryDrive.retry" : "libraryDrive.add")}
         </Button>

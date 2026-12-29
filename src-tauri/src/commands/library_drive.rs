@@ -287,10 +287,13 @@ fn book_with_content(db: &Db, sha256: &str) -> AppResult<Option<String>> {
 pub async fn library_drive_download(
     path: String,
     app: AppHandle,
+    db: State<'_, Db>,
     local: State<'_, LocalDir>,
     secrets: State<'_, Secrets>,
     state: State<'_, LibraryDriveState>,
 ) -> AppResult<ImportBatchResult> {
+    // The same question, and the same remembered answer, as a book from iCloud.
+    crate::platform::icloud::cellular::enforce(&db)?;
     let (_running, cancelled) = state.begin_download()?;
     let (account, drive) = connected(&secrets)?;
     let report = |received, total| {
