@@ -211,10 +211,7 @@ export default function BookDetails() {
   }, [book, prepare]);
   const prepareView = id ? autoStatus.statusOf(id) : null;
   // What is left to offer moves on with each finished chapter.
-  const choice = useChapterChoice(id ?? null, [
-    prepareView?.state, prepareView?.paused, prepareView?.wholeBook,
-    prepareView?.chapters?.done, prepareView?.chapters?.total, prepareView?.chapters?.next,
-  ].join());
+  const choice = useChapterChoice(id ?? null);
   const rows = prepareRows(prepareView, choice, t, i18n.language);
   // A new native menu closes the open one, so it leaves out the chapter in
   // work, which moves on by itself.
