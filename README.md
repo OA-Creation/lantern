@@ -23,14 +23,14 @@ Lantern 是一款给中文读者用的英语原著阅读器。它按你的水平
 
 <table>
 <tr>
-<td width="46%" valign="top">
+<td colspan="2" valign="top">
 <b>人物关系：人物再多，也记得谁是谁</b><br><br>
-选中一个人名，就能看到这是谁、和谁有关系。每条关系都带着书里的原句，点一下跳到那一处；还能把人物关系画成一张图。默认只写到你读到的地方。
+选中一个人名，就能看到这是谁、和谁有关系。点「看关系图」，这个人和身边的人就画成一张图：连线是书里写明的，还是某个人物说的，一眼分得清。每条关系都带着书里的原句，点一下跳到那一处。默认只写到你读到的地方。<br><br>
+<img src="assets/screenshots/people-graph.png" alt="人物关系图：Elizabeth 身边的人" width="58%"> <img src="assets/screenshots/person-card.png" alt="人物卡：这是谁、和谁有关系" width="40%">
 </td>
-<td><img src="assets/screenshots/person-card.png" alt="人物关系：这是谁、和谁有关系"></td>
 </tr>
 <tr>
-<td valign="top">
+<td width="46%" valign="top">
 <b>哪里不懂，选中就问</b><br><br>
 读到不懂的一句，选中它，点「讨论这句」，写下你的问题。回答就在书旁边，带着这一句和前后文，可以接着追问。译文、讲解、人物卡和自己的笔记里的句子，也能这样问。
 </td>

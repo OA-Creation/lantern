@@ -25,14 +25,14 @@ The interface and explanations are currently tuned for Chinese-speaking readers;
 
 <table>
 <tr>
-<td width="46%" valign="top">
+<td colspan="2" valign="top">
 <b>Character relationships: keep track of who is who</b><br><br>
-Select a name to see who it is and how they are connected to others. Every relationship comes with the book's own sentence, one click away, and the people can be drawn as a graph. By default it goes only as far as you have read.
+Select a name to see who it is and how they are connected to others. Choose View graph to see the people around them drawn as one picture, where the lines tell what the book states from what a character only says. Every relationship comes with the book's own sentence, one click away. By default it goes only as far as you have read.<br><br>
+<img src="assets/screenshots/people-graph.png" alt="Relationship graph: the people around Elizabeth" width="58%"> <img src="assets/screenshots/person-card.png" alt="Person card: who this is and how they are connected" width="40%">
 </td>
-<td><img src="assets/screenshots/person-card.png" alt="Character relationships: who this is and how they are connected"></td>
 </tr>
 <tr>
-<td valign="top">
+<td width="46%" valign="top">
 <b>Stuck on a sentence? Select it and ask</b><br><br>
 Select a sentence you don't understand, choose Discuss this and type your question. The answer appears beside the book, with that sentence and its context in mind, and you can keep asking. Sentences in translations, explanations, person cards and your own notes work the same way.
 </td>
