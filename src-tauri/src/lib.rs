@@ -620,6 +620,7 @@ pub fn run() {
             app.manage(commands::transfer::PendingImport::default());
             app.manage(commands::books::OpenRequest::default());
             app.manage(commands::remote_sync::RemoteSyncState::default());
+            app.manage(commands::library_drive::LibraryDriveState::default());
             app.manage(sync::activity::SyncActivity::default());
             // iOS: the cloud-drive runner hears of going to the back and
             // coming back from UIKit itself; the last pass then starts before
@@ -1179,6 +1180,10 @@ pub fn run() {
             commands::sync::sync_cancel,
             commands::sync::sync_compact,
             commands::sync::sync_remove_peer,
+            commands::library_drive::library_drive_status,
+            commands::library_drive::library_drive_connect,
+            commands::library_drive::library_drive_disconnect,
+            commands::library_drive::library_drive_list,
             commands::remote_sync::remote_sync_status,
             commands::remote_sync::remote_sync_test,
             commands::remote_sync::remote_sync_enable,
