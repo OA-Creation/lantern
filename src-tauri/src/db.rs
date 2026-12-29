@@ -2302,10 +2302,11 @@ mod tests {
         let before = dump(&conn);
         assert!(before.iter().any(|rows| !rows.is_empty()));
 
-        Db::run_migrations_on(&conn).unwrap();
+        // Without the sync repair, which marks the library as its own where it is on.
+        Db::upgrade_library(&conn, false).unwrap();
         // A second run, as after a rewound watermark.
         conn.execute("UPDATE schema_version SET version = 108", []).unwrap();
-        Db::run_migrations_on(&conn).unwrap();
+        Db::upgrade_library(&conn, false).unwrap();
         assert_eq!(dump(&conn), before);
         assert_eq!(strings(&conn, "SELECT book_id || changed || published FROM ai_notes_own"), ["b110"]);
         drop(conn);
