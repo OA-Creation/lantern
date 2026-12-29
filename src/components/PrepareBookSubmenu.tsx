@@ -1,8 +1,9 @@
-import { Fragment, useId, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { isPaletteRowActivation } from "./command-palette/palette-model";
 import Button from "./ui/Button";
+import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import type { ChapterChoice } from "../hooks/useShelfAutoStatus";
 import type { OnPrepare } from "./ShelfChapterDetails";
 import { choosePrepareRow, prepareRows, type PrepareMenu } from "../utils/prepareRows";
@@ -52,6 +53,13 @@ export function TypedRange({ choice, onPrepare, inSheet = false }: {
   const [last, setLast] = useState("");
   const [typing, setTyping] = useState(false);
   const problemId = useId();
+  // The sheet is all about these numbers, so a keyboard can type at once. A
+  // finger's keyboard comes when a box is tapped, not over the rising sheet.
+  const firstBox = useRef<HTMLInputElement>(null);
+  const ready = !useCoarsePointer() && inSheet;
+  useEffect(() => {
+    if (ready) firstBox.current?.focus({ preventScroll: true });
+  }, [ready]);
   const { run, problem } = typedRun(first, last, choice.count, typing);
   const start = () => {
     setTyping(false);
@@ -63,6 +71,7 @@ export function TypedRange({ choice, onPrepare, inSheet = false }: {
   };
   const box = (which: "first" | "last") => (
     <input
+      ref={which === "first" ? firstBox : undefined}
       value={which === "first" ? first : last}
       onChange={(event) => {
         (which === "first" ? setFirst : setLast)(chapterDigits(event.target.value));
