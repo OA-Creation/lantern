@@ -81,9 +81,8 @@ pub(crate) use source_hash_backfill::verify_legacy_hash;
 #[allow(unused_imports)]
 pub(crate) use import::{
     announce_open_request, do_import_epub, do_import_from_path, do_import_pdf, do_import_text,
-    import_external_paths, import_received_files, is_importable_book_path, normalize_book_title,
-    open_external_paths,
-    Imported,
+    import_downloaded_book, import_external_paths, import_received_files, is_importable_book_path,
+    normalize_book_title, open_external_paths, ImportBatchResult, Imported,
 };
 #[doc(hidden)]
 pub use mutate::{

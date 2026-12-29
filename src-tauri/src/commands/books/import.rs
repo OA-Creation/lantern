@@ -854,6 +854,18 @@ fn import_received_batch(
     result
 }
 
+/// One book downloaded from a drive (`library_drive`): the picker's contract.
+/// The caller deletes the file. Blocks; not for the main thread.
+pub(crate) fn import_downloaded_book(path: &Path, app: &AppHandle) -> ImportBatchResult {
+    let mut result = ImportBatchResult::default();
+    let outcome = import_user_selected_path(path, &app.state(), &app.state(), app);
+    result.add(display_file_name(path), path, outcome);
+    if !result.imported.is_empty() {
+        let _ = app.emit("book-imported", ());
+    }
+    result
+}
+
 fn received_failures(received: &crate::platform::book_intake::Received) -> Vec<ImportFailure> {
     received
         .failures
