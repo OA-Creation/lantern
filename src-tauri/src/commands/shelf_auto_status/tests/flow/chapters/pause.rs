@@ -72,6 +72,13 @@ async fn a_whole_book_paused_at_any_job_goes_on_and_nothing_is_paid_for_twice() 
     };
     let through = with_ties().await;
     let all = through.run().await;
+    // The vectors are paid for as well, so the count needs them to be kept.
+    let vectors: i64 = through
+        .db
+        .reader()
+        .query_row("SELECT count(*) FROM book_chunk_embeddings", [], |row| row.get(0))
+        .unwrap();
+    assert!(vectors > 0);
     let whole = through.entry();
     assert!(whole.has_done(RELATIONS_JOB) && whole.partial.is_empty());
     for at in (1..all).step_by(2) {

@@ -495,13 +495,30 @@ mod flow {
 
     /// Cannot be read on the first chapter, and refuses the second.
     const BABBLE_THEN_REFUSE: u8 = 10;
-    /// `ANSWER`, and no relationships in the passages asked about.
+    /// `ANSWER`, no relationships in the passages asked about, and vectors
+    /// where they are asked for.
     const EMPTY_OR_NONE: u8 = 11;
 
     #[derive(Default)]
     struct Fake {
         mode: AtomicU8,
         calls: AtomicUsize,
+    }
+
+    fn head_of(request: &str) -> &str {
+        request.lines().next().unwrap_or_default()
+    }
+
+    /// One vector for each text of an embedding request.
+    fn vectors_for(request: &str) -> String {
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        let mut vector = vec![0.0; crate::ai::grounding::vector::DEFAULT_EMBEDDING_DIMENSIONS];
+        vector[0] = 1.0;
+        let data: Vec<_> = (0..body["input"].as_array().unwrap().len())
+            .map(|index| serde_json::json!({ "index": index, "embedding": vector }))
+            .collect();
+        serde_json::json!({ "data": data }).to_string()
     }
 
     async fn fake_model(fake: Arc<Fake>) -> String {
@@ -557,6 +574,12 @@ mod flow {
                         let body = r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#;
                         format!(
                             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if mode == EMPTY_OR_NONE && head_of(&request).contains("/embeddings ") {
+                        let body = vectors_for(&request);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         )
                     } else {
