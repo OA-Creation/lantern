@@ -25,7 +25,7 @@
   "syncActivity.channel.icloud": "iCloud",
   "syncActivity.channelOk": "已同步 · {{time}}",
   "syncActivity.count": "{{count}} 项",
-  "syncActivity.error.auth": "网盘账号或密码不对了，请到设置里重新登录。",
+  "syncActivity.error.auth": "网盘拒绝了登录或写入，请到设置里看看这个账号。",
   "syncActivity.error.offline": "连不上网络，联网后会自动再试。",
   "syncActivity.error.other": "同步中途出了问题，稍后会自动再试。",
   "syncActivity.error.server_error": "网盘服务器暂时出错，稍后会自动再试。",

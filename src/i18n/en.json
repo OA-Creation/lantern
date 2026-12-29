@@ -25,7 +25,7 @@
   "syncActivity.channel.icloud": "iCloud",
   "syncActivity.channelOk": "Synced · {{time}}",
   "syncActivity.count": "{{count}}",
-  "syncActivity.error.auth": "The cloud drive no longer accepts the sign-in. Sign in again in Settings.",
+  "syncActivity.error.auth": "The cloud drive refused the sign-in or the upload. Check the account in Settings.",
   "syncActivity.error.offline": "No connection. It will try again once you're online.",
   "syncActivity.error.other": "Something went wrong partway. It will try again shortly.",
   "syncActivity.error.server_error": "The cloud drive's server had a problem. It will try again shortly.",

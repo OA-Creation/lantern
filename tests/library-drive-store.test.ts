@@ -93,3 +93,28 @@ test("an account that cannot be read is not taken for no account", async () => {
   await store.refresh();
   assert.deepEqual(store.get(), { account: ACCOUNT, connecting: false, errorKey: null });
 });
+
+test("a page opened again still says how the attempt ended, until it is left", async () => {
+  const { fake, store } = backend();
+  await store.refresh();
+  const connecting = store.connect(LOGIN);
+  store.forgetError(); // the page is closed while connecting
+  fake.attempts[0].reject("AUTH");
+  await connecting;
+  await store.refresh(); // and opened again
+  assert.equal(store.get().errorKey, "libraryDrive.error.auth");
+  store.forgetError();
+  assert.equal(store.get().errorKey, null);
+});
+
+test("a cancel's own reading does not wipe the next attempt's error", async () => {
+  const { fake, store } = backend();
+  await store.refresh();
+  void store.connect(LOGIN);
+  const cancelled = store.disconnect();
+  const second = store.connect(LOGIN);
+  fake.attempts[1].reject("CONFIG");
+  await second;
+  await cancelled;
+  assert.equal(store.get().errorKey, "libraryDrive.error.config");
+});

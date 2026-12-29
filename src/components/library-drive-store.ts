@@ -39,12 +39,12 @@ export function createLibraryDriveStore(call: Call) {
     for (const listener of listeners) listener();
   };
 
-  /** Read the account again; an old error goes with it. */
+  /** Read the account again. Clears only its own error, not how an attempt ended. */
   const refresh = async () => {
     const read = ++reads;
     try {
       const account = (await call("library_drive_status")) as LibraryDriveAccount | null;
-      if (read === reads) set({ account, errorKey: null });
+      if (read === reads) set(state.account === undefined ? { account, errorKey: null } : { account });
     } catch (error) {
       if (read === reads) set({ account: undefined, errorKey: libraryDriveErrorKey(String(error)) });
     }
@@ -89,10 +89,16 @@ export function createLibraryDriveStore(call: Call) {
     if (failed && change === changes) set({ errorKey: failed });
   };
 
+  /** The page that showed the last error is gone; an attempt under way keeps its own. */
+  const forgetError = () => {
+    if (!state.connecting && state.errorKey) set({ errorKey: null });
+  };
+
   return {
     refresh,
     connect,
     disconnect,
+    forgetError,
     get: () => state,
     subscribe: (listener: () => void) => {
       listeners.add(listener);

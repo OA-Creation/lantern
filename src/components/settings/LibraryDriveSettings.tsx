@@ -24,6 +24,7 @@ export default function LibraryDriveSettings() {
 
   useEffect(() => {
     void libraryDrive.refresh();
+    return libraryDrive.forgetError;
   }, []);
 
   const address = cleanText(serverUrl);
@@ -62,7 +63,8 @@ export default function LibraryDriveSettings() {
     saveLabel: t("libraryDrive.connect"),
     save: connect,
     discard: () => {
-      if (connecting) disconnect();
+      // Asked now, not when the question opened: it can start an attempt itself.
+      if (libraryDrive.get().connecting) disconnect();
       clearForm();
     },
   } : null);
