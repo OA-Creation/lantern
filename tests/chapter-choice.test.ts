@@ -134,7 +134,18 @@ test("the wide book page's button offers the same lines, and each one closes the
     button.click();
     await sleep(400);
     lines()[0].click();
-    return { opened, closed, asked };
+    await sleep(400);
+    button.click();
+    await sleep(400);
+    const boxes = [...document.querySelectorAll("input")];
+    for (const box of boxes) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(box, "7");
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    await sleep(50);
+    // Let through, this Enter would press the button that has the focus again.
+    const letThrough = boxes[1].dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    return { opened, closed, asked, letThrough };
   `);
-  assert.deepEqual(seen, { opened: [4, 0], closed: [0, true], asked: [[30, 49], null] });
+  assert.deepEqual(seen, { opened: [4, 0], closed: [0, true], asked: [[30, 49], null, [7, 7]], letThrough: false });
 });

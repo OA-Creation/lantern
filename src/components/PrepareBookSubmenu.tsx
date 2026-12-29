@@ -79,7 +79,10 @@ export function TypedRange({ choice, onPrepare, inSheet = false }: {
       }}
       onBlur={() => setTyping(false)}
       onKeyDown={(event) => {
-        if (isPaletteRowActivation(event.nativeEvent)) start();
+        if (!isPaletteRowActivation(event.nativeEvent)) return;
+        // Or this Enter would press the button that gets the focus back.
+        event.preventDefault();
+        start();
       }}
       inputMode="numeric"
       autoComplete="off"
