@@ -64,11 +64,11 @@ import { useCoverThumbsReady } from "../hooks/useCoverThumbsReady";
 import ProgressBar from "../components/ui/ProgressBar";
 import Toast from "../components/ui/Toast";
 import { useChapterChoice, usePrepareBook } from "../hooks/usePrepareBook";
+import PrepareBookButton from "../components/PrepareBookButton";
 import PrepareRangeSheet from "../components/PrepareRangeSheet";
-import { choosePrepareRow, prepareRows } from "../utils/prepareRows";
+import { choosePrepareRow, prepareRows, type PrepareMenu } from "../utils/prepareRows";
 import ShelfAutoStatusLine from "../components/ShelfAutoStatusLine";
 import {
-  prepareWholeBookLabel,
   useShelfAutoStatus,
 } from "../hooks/useShelfAutoStatus";
 
@@ -205,10 +205,6 @@ export default function BookDetails() {
   );
 
   const { difficulty, loading, callError, compute, setOverride } = useBookDifficulty(id);
-  const prepareLabel = prepareWholeBookLabel(t, i18n.language);
-  const handlePrepareWholeBook = useCallback(() => {
-    if (book) prepare(book, null);
-  }, [book, prepare]);
   const prepareView = id ? autoStatus.statusOf(id) : null;
   // What is left to offer moves on with each finished chapter.
   const choice = useChapterChoice(id ?? null);
@@ -216,14 +212,14 @@ export default function BookDetails() {
   // A new native menu closes the open one, so it leaves out the chapter in
   // work, which moves on by itself.
   const rowsKey = JSON.stringify(rows.map((group) => group.map((row) => (row.id === "prepare:pause" ? { ...row, hint: undefined } : row))));
+  const prepareMenu: PrepareMenu = {
+    view: prepareView,
+    actions: autoStatus.actions,
+    onPrepare: (chapters) => { if (book) prepare(book, chapters); },
+    onChoose: (found) => { if (book) chooser.ask(book, found); },
+  };
   const handlePrepareRow = (rowId: string) => {
-    if (!book) return;
-    choosePrepareRow(rowId, book.id, {
-      view: prepareView,
-      actions: autoStatus.actions,
-      onPrepare: (chapters) => prepare(book, chapters),
-      onChoose: (found) => chooser.ask(book, found),
-    }, choice, () => {});
+    if (book) choosePrepareRow(rowId, book.id, prepareMenu, choice, () => {});
   };
 
   useEffect(() => {
@@ -534,9 +530,7 @@ export default function BookDetails() {
                 </span>
               </Button>
               <div className="toolbar-group">
-                <Button variant="ghost" size="toolbar" className="text-text-secondary" onClick={handlePrepareWholeBook}>
-                  {prepareLabel}
-                </Button>
+                <PrepareBookButton bookId={book.id} menu={prepareMenu} choice={choice} />
                 <Button variant="ghost" size="toolbar" className="text-text-secondary" onClick={() => setEditing(true)}>
                   {t("bookMenu.editInfo")}
                 </Button>
