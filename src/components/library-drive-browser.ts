@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { ImportBatchResult } from "../hooks/useBooks";
 import { importFailureMessageKey } from "./onboarding/onboarding-state.ts";
+import { isCellularConsentError } from "../hooks/cellular-consent.ts";
 import type { ReplaceCandidate } from "./ReplaceBookDialog";
 import { libraryDriveErrorKey, type LibraryDriveAccount } from "./library-drive.ts";
 
@@ -128,7 +129,11 @@ export function createLibraryDriveBrowser(call: Call) {
     if (state.loading) void reload();
   };
 
-  const add = async (path: string) => {
+  /**
+   * Take one book. On mobile data the backend refuses until the reader has
+   * agreed: `askConsent` puts the question, and a yes starts the book again.
+   */
+  const add = async (path: string, askConsent: () => Promise<"allow" | "deny">): Promise<void> => {
     if (state.download) return;
     set({ download: { path, received: 0, total: 0, cancelling: false }, failed: null });
     const from = accountKey;
@@ -141,6 +146,12 @@ export function createLibraryDriveBrowser(call: Call) {
       const failure = result.failures[0];
       if (failure) errorKey = importFailureMessageKey(failure.error) ?? "libraryDrive.error.generic";
     } catch (error) {
+      if (isCellularConsentError(error)) {
+        // Not a download while the question stands: it may never be answered.
+        set({ download: null });
+        if ((await askConsent()) === "allow") return add(path, askConsent);
+        return;
+      }
       errorKey = libraryDriveErrorKey(String(error));
     }
     set({
