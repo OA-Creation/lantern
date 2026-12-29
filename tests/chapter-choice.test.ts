@@ -25,6 +25,7 @@ async function run(t: { after: (fn: () => void) => void }, script: string) {
         import { mockIPC } from "@tauri-apps/api/mocks";
         import { emit } from "@tauri-apps/api/event";
         import { useChapterChoice } from "./src/hooks/usePrepareBook";
+        import PrepareBookButton from "./src/components/PrepareBookButton";
         import PrepareRangeSheet from "./src/components/PrepareRangeSheet";
 
         const root = createRoot(document.getElementById("app"));
@@ -110,4 +111,41 @@ test("the sheet of two numbers takes the keyboard at once, but not a finger's", 
     return result;
   `);
   assert.deepEqual(seen, { finger: [2, -1], mouse: [2, 0] });
+});
+
+test("the wide book page's button offers the same lines, and each one closes them", async (t) => {
+  const seen = await run(t, `
+    const asked = [];
+    const menu = {
+      view: null, actions: {},
+      onPrepare: (chapters) => asked.push(chapters), onChoose: () => asked.push("choose"),
+    };
+    root.render(<PrepareBookButton bookId="b" menu={menu} choice={{ pages: false, count: 136, next: 30 }} />);
+    await sleep(50);
+    const button = document.querySelector("#app button");
+    const lines = () => [...document.querySelectorAll("[role=dialog] button")];
+    button.click();
+    await sleep(400);
+    // Opening it starts nothing: before, this button asked for the whole book.
+    const opened = [lines().length, asked.length];
+    lines()[1].click();
+    await sleep(400);
+    const closed = [lines().length, document.activeElement === button];
+    button.click();
+    await sleep(400);
+    lines()[0].click();
+    await sleep(400);
+    button.click();
+    await sleep(400);
+    const boxes = [...document.querySelectorAll("input")];
+    for (const box of boxes) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(box, "7");
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    await sleep(50);
+    // Let through, this Enter would press the button that has the focus again.
+    const letThrough = boxes[1].dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    return { opened, closed, asked, letThrough };
+  `);
+  assert.deepEqual(seen, { opened: [4, 0], closed: [0, true], asked: [[30, 49], null, [7, 7]], letThrough: false });
 });
