@@ -40,14 +40,40 @@ const ERROR_KEYS: Record<string, string> = {
   PROTOCOL: "libraryDrive.error.notWebdav",
   CONFIG: "libraryDrive.error.config",
   PLAIN_HTTP: "libraryDrive.plainHttp",
+  NOT_CONNECTED: "libraryDrive.error.notConnected",
+  BUSY: "libraryDrive.error.busy",
+  NOT_A_BOOK: "libraryDrive.error.notABook",
+  TOO_LARGE: "libraryDrive.error.tooLarge",
+  DISK_FULL: "libraryDrive.error.diskFull",
+  LOCAL_IO: "libraryDrive.error.localIo",
 };
 
 /**
  * The sentence for an error a `library_drive_*` command returned, or null when
- * a later connect or disconnect overtook this one and there is nothing to say.
+ * there is nothing to say: a later connect or disconnect overtook this one, or
+ * the reader cancelled it.
  */
 export function libraryDriveErrorKey(error: string): string | null {
   const code = /LIBRARY_DRIVE_([A-Z_]+)/.exec(error)?.[1] ?? "";
-  if (code === "SUPERSEDED") return null;
+  if (code === "SUPERSEDED" || code === "CANCELLED") return null;
   return ERROR_KEYS[code] ?? "libraryDrive.error.generic";
+}
+
+/** 「0.8 MB」, 「38 MB」; empty when the drive did not say. */
+export function driveFileSize(bytes: number): string {
+  if (bytes <= 0) return "";
+  if (bytes < 100 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${megabytes(bytes, bytes)} MB`;
+}
+
+/** 「16 / 38 MB」, or only what has come when the drive gives no size. */
+export function driveProgress(received: number, total: number): string {
+  if (total <= 0) return `${megabytes(received, received)} MB`;
+  return `${megabytes(received, total)} / ${megabytes(total, total)} MB`;
+}
+
+/** A decimal only while the whole is small enough for one to matter. */
+function megabytes(bytes: number, whole: number): string {
+  const mb = bytes / (1024 * 1024);
+  return whole < 10 * 1024 * 1024 ? mb.toFixed(1) : String(Math.round(mb));
 }
