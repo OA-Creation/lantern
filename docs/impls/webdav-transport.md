@@ -25,6 +25,7 @@ transport never parses a log or snapshot; it moves bytes and checks sizes.
 | `transfer.rs` | One pass: three-way comparison against the record, then uploads, downloads and deletions in a fixed order. |
 | `waiting.rs` | What has not gone up yet, from the record and the folder, for the reset dialog. |
 | `runner.rs` | When passes run, and backoff after failures. |
+| `library.rs` | `LibraryDrive`: looking at and downloading books from a drive the user keeps them on. Not part of sync; see below. |
 | `testing.rs`, `tests.rs` | An in-process WebDAV server with fault switches, and the integration tests. |
 
 ## Rules
@@ -117,6 +118,23 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
 - **Temporary uploads** carry `WebDavConfig::temp_tag` (set it to the device id); a pass
   removes this device's leftovers from cut-off uploads.
 - **A remote folder that is gone** is recreated and refilled from this device.
+
+## Reading books from a drive (`library.rs`)
+
+`LibraryDrive` shares `WebDavStore` with sync and nothing else: no `Lantern/` folder, no
+record, an account of its own. Nothing calls it yet.
+
+- **It cannot write.** The store is private to it, and it offers list, stat and download only.
+- Paths are relative to the address the user typed; `.`, `..` and empty segments are refused.
+- **Redirected downloads are followed** (`follow_redirects`, at most 5): many servers answer a
+  GET with a link to where the file really is. The password goes only to the origin the user
+  typed, and https is never left for http. A cut download that is redirected starts again
+  from the beginning: the other address cannot be trusted to compare the version. Sync still
+  treats a redirect as an error.
+- **No limit on the whole request** (`idle_timeout`): a large book on a slow drive may take
+  long, so only 60 seconds of silence ends it.
+- **403 is `Forbidden`, 401 is `Auth`**, so the screen can tell "no permission here" from
+  "wrong password". Sync gives both the code `auth`, as before.
 
 ## Wiring conventions (for packages 2, 10 and 12)
 
