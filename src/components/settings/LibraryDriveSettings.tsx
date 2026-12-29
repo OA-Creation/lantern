@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
 import Input from "../ui/Input";
@@ -7,7 +6,8 @@ import SettingsRow, { SettingsGroup, SettingsNotice } from "./SettingsRow";
 import { useUnsavedForm } from "./unsaved-forms";
 import { ROW_CONTROL_WIDTH } from "./types";
 import { cleanText } from "../../utils/cleanInput";
-import { isPlainHttp, libraryDriveErrorKey, type LibraryDriveAccount } from "../library-drive";
+import { isPlainHttp } from "../library-drive";
+import { libraryDrive, useLibraryDrive } from "../library-drive-store";
 
 /**
  * 网盘书库: the WebDAV address books are added from. Apart from 网盘同步 in
@@ -16,27 +16,15 @@ import { isPlainHttp, libraryDriveErrorKey, type LibraryDriveAccount } from "../
  */
 export default function LibraryDriveSettings() {
   const { t } = useTranslation();
-  /** `undefined` until the first answer, `null` when not connected. */
-  const [account, setAccount] = useState<LibraryDriveAccount | null | undefined>(undefined);
-  const [connecting, setConnecting] = useState(false);
-  const [errorKey, setErrorKey] = useState<string | null>(null);
+  const { account, connecting, errorKey } = useLibraryDrive();
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [serverUrl, setServerUrl] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
 
-  const refresh = useCallback(async () => {
-    try {
-      setAccount(await invoke<LibraryDriveAccount | null>("library_drive_status"));
-    } catch (error) {
-      setAccount(null);
-      setErrorKey(libraryDriveErrorKey(String(error)));
-    }
-  }, []);
-
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    void libraryDrive.refresh();
+  }, []);
 
   const address = cleanText(serverUrl);
   const plainHttp = isPlainHttp(address);
@@ -48,50 +36,39 @@ export default function LibraryDriveSettings() {
   };
 
   const connect = async () => {
-    setConnecting(true);
-    setErrorKey(null);
-    try {
-      await invoke("library_drive_connect", {
-        serverUrl: address,
-        username: cleanText(username),
-        password: cleanText(password),
-        // The warning is on screen whenever this is true, above the button.
-        plainHttpAccepted: plainHttp,
-      });
-      clearForm();
-      await refresh();
-      return true;
-    } catch (error) {
-      setErrorKey(libraryDriveErrorKey(String(error)));
-      return false;
-    } finally {
-      setConnecting(false);
-    }
+    const connected = await libraryDrive.connect({
+      serverUrl: address,
+      username: cleanText(username),
+      // As typed: a space can be part of a password.
+      password,
+      // The warning is on screen, above the button, whenever this is true.
+      plainHttpAccepted: plainHttp,
+    });
+    if (connected) clearForm();
+    return connected;
   };
 
-  /** Also what stops an attempt to connect: the backend then saves nothing. */
-  const disconnect = async () => {
+  const disconnect = () => {
     setConfirmDisconnect(false);
-    setErrorKey(null);
-    try {
-      await invoke("library_drive_disconnect");
-    } catch (error) {
-      setErrorKey(libraryDriveErrorKey(String(error)));
-    }
-    await refresh();
+    void libraryDrive.disconnect();
   };
 
   const canConnect = !connecting && address !== "";
   // Address, account and password only count together, like the sync sign-in.
   useUnsavedForm(account === null && (address || cleanText(username) || password) ? {
     name: t("libraryDrive.title"),
-    canSave: canConnect,
+    // The question covers the warning about http://, so it cannot stand for it.
+    canSave: canConnect && !plainHttp,
     saveLabel: t("libraryDrive.connect"),
     save: connect,
-    discard: clearForm,
+    discard: () => {
+      if (connecting) disconnect();
+      clearForm();
+    },
   } : null);
 
-  if (account === undefined) return null;
+  // Not known yet: nothing to show, unless the account could not be read.
+  if (account === undefined && !errorKey) return null;
 
   const field = (
     label: string,
@@ -114,11 +91,18 @@ export default function LibraryDriveSettings() {
       <h3 className="mt-8 mb-1 text-callout font-semibold text-text-primary">{t("libraryDrive.title")}</h3>
       <SettingsGroup footnote={t("libraryDrive.footnote")}>
         {errorKey && (
-          <SettingsNotice tone="danger">
+          <SettingsNotice
+            tone="danger"
+            action={account === undefined && (
+              <Button variant="secondary" size="sm" onClick={() => void libraryDrive.refresh()}>
+                {t("libraryDrive.retry")}
+              </Button>
+            )}
+          >
             <p className="text-body">{t(errorKey)}</p>
           </SettingsNotice>
         )}
-        {account ? (
+        {account && (
           <SettingsRow
             title={t("libraryDrive.connected")}
             hint={[account.username, account.server_url].filter(Boolean).join(" · ")}
@@ -128,7 +112,7 @@ export default function LibraryDriveSettings() {
                   <Button variant="ghost" size="sm" onClick={() => setConfirmDisconnect(false)}>
                     {t("libraryDrive.cancel")}
                   </Button>
-                  <Button variant="primary" size="sm" onClick={() => void disconnect()}>
+                  <Button variant="primary" size="sm" onClick={disconnect}>
                     {t("libraryDrive.disconnectConfirm")}
                   </Button>
                 </div>
@@ -141,7 +125,8 @@ export default function LibraryDriveSettings() {
           >
             {confirmDisconnect && <p className="settings-hint">{t("libraryDrive.disconnectHint")}</p>}
           </SettingsRow>
-        ) : (
+        )}
+        {account === null && (
           <>
             <SettingsRow
               title={t("libraryDrive.address")}
@@ -169,7 +154,7 @@ export default function LibraryDriveSettings() {
               control={
                 <div className="flex shrink-0 gap-2">
                   {connecting && (
-                    <Button variant="ghost" size="sm" onClick={() => void disconnect()}>
+                    <Button variant="ghost" size="sm" onClick={disconnect}>
                       {t("libraryDrive.cancel")}
                     </Button>
                   )}
