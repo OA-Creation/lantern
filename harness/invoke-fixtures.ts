@@ -11,6 +11,7 @@
  * sweep is not asserting persistence, it is asserting "clicking this does not
  * throw".
  */
+import { emit } from "@tauri-apps/api/event";
 import type { AiCredential, AiProfile } from "../src/components/settings/ai-profile";
 import { inferOfflineEffortHints } from "../src/components/settings/ai-reasoning";
 import {
@@ -1578,6 +1579,37 @@ export const FIXTURES: Record<string, Fixture> = {
     return null;
   },
   library_drive_disconnect: () => null,
+  /** `?drive-list=wait|empty|OFFLINE|…` for the states of a folder; `?drive-get=wait|adding|late|OFFLINE|…` for a download. */
+  library_drive_list: (a: Args) => {
+    const state = new URLSearchParams(location.search).get("drive-list");
+    if (state === "wait") return new Promise(() => {});
+    if (state === "empty") return [];
+    if (state) throw new Error(`LIBRARY_DRIVE_${state}`);
+    const folder = String(a.folder);
+    const item = (name: string, mb = 0, bookId: string | null = null) => ({
+      name, path: folder ? `${folder}/${name}` : name, is_dir: mb === 0, size: Math.round(mb * 1024 * 1024), modified: null, book_id: bookId,
+    });
+    if (folder === "") return [item("书"), item("课件"), item("Emma - Jane Austen.epub", 0.9)];
+    return [item("Dracula - Bram Stoker.epub", 1.1), item("Middlemarch - George Eliot.epub", 1.9), item("英文小说"),
+      item("Moby Dick - Herman Melville.epub", 1.6, LIBRARY[0].id), item("The Time Machine - H. G. Wells.pdf", 38)];
+  },
+  library_drive_download: (a: Args) => {
+    const state = new URLSearchParams(location.search).get("drive-get");
+    const total = 38 * 1024 * 1024;
+    const progress = (received: number) => setTimeout(() => {
+      void emit("library-drive-progress", { path: a.path, received, total });
+    }, 50);
+    if (state === "wait" || state === "adding") {
+      progress(state === "wait" ? total * 0.42 : total);
+      return new Promise(() => {});
+    }
+    if (state === "late") {
+      return new Promise((_, reject) => setTimeout(() => reject(new Error("LIBRARY_DRIVE_INTERRUPTED")), 1500));
+    }
+    if (state) throw new Error(`LIBRARY_DRIVE_${state}`);
+    return { imported: [LIBRARY[0]], failures: [], on_shelf: [], replace_candidates: [] };
+  },
+  library_drive_cancel: () => null,
   remote_sync_test: () => null,
   remote_sync_enable: () => null,
   remote_sync_disable: () => null,

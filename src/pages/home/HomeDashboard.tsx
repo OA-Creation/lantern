@@ -1,3 +1,4 @@
+import type { StartImport } from "./useDriveImport";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
@@ -18,7 +19,7 @@ import {
 } from "../../components/SyncStatus";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import { platform } from "../../services/platform";
-import { isNativeChromeActive, type NavItemPayload } from "../../services/native-ios-chrome/core";
+import { isNativeChromeActive, type MenuNodePayload, type NavItemPayload } from "../../services/native-ios-chrome/core";
 import {
   buildSyncNavItem,
   setHomeDashboardTrailingItems,
@@ -47,7 +48,10 @@ interface HomeDashboardProps {
   refreshKey: number;
   /** Defers background IPC revalidation while a book-cover return morph is flying. */
   deferRefresh?: boolean;
-  onImport: () => void;
+  onImport: StartImport;
+  /** The two sources behind the native `+`, once a drive is connected. */
+  importMenu?: MenuNodePayload[];
+  onImportFrom: (source: string) => void;
   onReview: () => void;
   onOpenFilter: (filter: string) => void;
 }
@@ -76,7 +80,7 @@ const cachedLeftMinutes = new Map<string, number | null>();
  * for), tucks the chapter's words out of the 接着读 card, and stands the three
  * 今日 tiles on end so they fit one row.
  */
-const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount, refreshKey, deferRefresh = false, onImport, onReview, onOpenFilter }: HomeDashboardProps) {
+const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount, refreshKey, deferRefresh = false, onImport, importMenu, onImportFrom, onReview, onOpenFilter }: HomeDashboardProps) {
   const { t, i18n } = useTranslation();
   const [now] = useState(() => new Date());
   const [book, setBook] = useState<Book | null>(() => cachedContinueBook);
@@ -168,7 +172,7 @@ const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount,
           )}
           {isNarrow ? (
             nativeChrome ? (
-              <NativeHomeNavBarSync userName={userName} onImport={onImport} />
+              <NativeHomeNavBarSync userName={userName} onImport={onImport} importMenu={importMenu} onImportFrom={onImportFrom} />
             ) : (
               <>
                 <SyncStatusCircleButton />
@@ -256,18 +260,24 @@ export default HomeDashboard;
 function NativeHomeNavBarSync({
   userName,
   onImport,
+  importMenu,
+  onImportFrom,
 }: {
   userName: string;
   onImport: () => void;
+  importMenu?: MenuNodePayload[];
+  onImportFrom: (source: string) => void;
 }) {
   const { t } = useTranslation();
   const sync = useSyncButtonState();
   const [syncSheetOpen, setSyncSheetOpen] = useState(false);
   const onImportRef = useRef(onImport);
+  const onImportFromRef = useRef(onImportFrom);
 
   useEffect(() => {
     onImportRef.current = onImport;
-  }, [onImport]);
+    onImportFromRef.current = onImportFrom;
+  }, [onImport, onImportFrom]);
 
   const initials = avatarInitials(userName || t("settings.general.displayNameDefault"));
   const importLabel = t("home.import");
@@ -282,6 +292,7 @@ function NativeHomeNavBarSync({
       id: "import",
       sfSymbol: "plus",
       accessibilityLabel: importLabel,
+      ...(importMenu && { menu: importMenu }),
     });
     items.push({
       id: "avatar",
@@ -289,7 +300,7 @@ function NativeHomeNavBarSync({
       accessibilityLabel: settingsLabel,
     });
     return items;
-  }, [sync.visible, sync.state, sync.label, importLabel, initials, settingsLabel]);
+  }, [sync.visible, sync.state, sync.label, importLabel, importMenu, initials, settingsLabel]);
 
   useEffect(() => {
     setHomeDashboardTrailingItems(trailingItems);
@@ -302,8 +313,9 @@ function NativeHomeNavBarSync({
   }, []);
 
   useEffect(() => {
-    return subscribeNativeNavAction(({ actionId }) => {
+    return subscribeNativeNavAction(({ actionId, menuItemId }) => {
       if (actionId === "sync") setSyncSheetOpen(true);
+      else if (actionId === "import" && menuItemId) onImportFromRef.current(menuItemId);
       else if (actionId === "import") onImportRef.current();
       else if (actionId === "avatar") openSettings();
     });
