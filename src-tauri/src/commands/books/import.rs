@@ -1115,7 +1115,7 @@ fn display_file_name(path: &Path) -> String {
         .to_string()
 }
 
-fn is_importable_book_path(path: &Path) -> bool {
+pub(crate) fn is_importable_book_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {

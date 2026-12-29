@@ -122,7 +122,14 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
 ## Reading books from a drive (`library.rs`)
 
 `LibraryDrive` shares `WebDavStore` with sync and nothing else: no `Lantern/` folder, no
-record, an account of its own. Nothing calls it yet.
+record, an account of its own.
+
+`commands/library_drive.rs` holds that account: address, user name and password as one value
+in `secrets.db` (`library_drive.account`), so it is replaced and removed in one step. It is
+never synced or backed up, and a reset removes it. Connecting lists the address once, writes
+nothing to the drive, and keeps the account before when it fails or when a later change
+overtook it. Errors are `LIBRARY_DRIVE_<CODE>`, without address, path or the server's words.
+No screen uses the commands yet.
 
 - **It cannot write.** The store is private to it, and it offers list, stat and download only.
 - Paths are relative to the address the user typed; `.`, `..` and empty segments are refused.
