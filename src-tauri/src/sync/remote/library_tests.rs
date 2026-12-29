@@ -301,6 +301,12 @@ async fn a_silent_drive_is_given_up_on_and_a_large_file_is_refused() {
     assert!(matches!(error, RemoteError::Interrupted(_)), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(10));
 
+    // Not even a first word: asked once, or the reader waits through every try.
+    let mute = scripted(true, |_| String::new()).await;
+    let error = drive(&mute.url, PASSWORD).list("").await.unwrap_err();
+    assert!(matches!(error, RemoteError::Offline(_)), "{error:?}");
+    assert_eq!(mute.heads.lock().unwrap().len(), 1);
+
     let large =
         scripted(false, |_| "HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n".into()).await;
     assert!(matches!(
