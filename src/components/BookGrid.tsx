@@ -84,7 +84,7 @@ const BookCard = memo(function BookCard({
         data-press="none"
         data-haptic={book.file_missing || pending ? undefined : "light"}
         data-located={located ? "" : undefined}
-        className={`block w-full min-w-0 text-left group ${sortable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${animate ? "motion-stagger-in" : ""} ${pending ? "cursor-wait" : ""}`}
+        className={`block w-full min-w-0 select-none text-left group ${sortable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${animate ? "motion-stagger-in" : ""} ${pending ? "cursor-wait" : ""}`}
         style={animate ? ({ "--motion-stagger-index": Math.min(index, STAGGER_CAP) } as React.CSSProperties) : undefined}
       >
         {/* An unavailable book dims its cover, not its title and author. */}
