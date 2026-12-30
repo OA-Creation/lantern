@@ -16,7 +16,8 @@
 #   3. reading   android-smoke-check.mjs   page turns, word card and dictionary,
 #                                          pronounce, settings / position / library
 #                                          surviving a kill and restart, a book
-#                                          shared again opening, not doubling
+#                                          shared again opening, not doubling,
+#                                          a book from a WebDAV drive
 #   4. restart   android-smoke-restart.sh  a book opened from another app while
 #                                          Android restarts the starting screen
 #   5. speech    android-speech-check.sh   read aloud through the system engine
@@ -89,7 +90,7 @@ else
   imported=1
 fi
 if [ $imported = 0 ]; then
-  step reading 30 node scripts/android-smoke-check.mjs "$OUT"
+  step reading 30 node scripts/android-smoke-check.mjs "$OUT" "$BOOKS"
 else
   result[reading]="skipped (no imported book)"
 fi
