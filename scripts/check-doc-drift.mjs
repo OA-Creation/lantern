@@ -12,10 +12,11 @@
  * which is the way to say "I read the doc, it still holds". On main the line is
  * also read from the description of the pull request each pushed commit merged:
  * the squash commit does not carry the description, so a pull request that
- * passed would otherwise turn main red.
+ * passed would otherwise turn main red. The merge queue reads the descriptions
+ * of the pull requests it is about to land the same way.
  *
  *   node scripts/check-doc-drift.mjs                    your branch vs origin/main, working tree included
- *   node scripts/check-doc-drift.mjs --event <file>     CI: a pull_request or push event payload
+ *   node scripts/check-doc-drift.mjs --event <file>     CI: a pull_request, merge_group or push event payload
  *   node scripts/check-doc-drift.mjs --files a b ...    just these paths (tests, dry runs)
  */
 import { execFileSync } from "node:child_process";
@@ -114,9 +115,35 @@ export async function mergedNotes(shas, pullsFor) {
   return notes.join("\n");
 }
 
-async function pullsFromGitHub(sha) {
+/**
+ * The pull requests a merge-queue group lands: the one its branch is named
+ * after, and the `(#12)` that ends the title of each commit on it.
+ */
+export function queuedPulls(headRef, titles) {
+  const numbers = [headRef?.match(/\/pr-(\d+)-[0-9a-f]+$/)?.[1], ...titles.map((title) => title.match(/\(#(\d+)\)$/)?.[1])];
+  return [...new Set(numbers.filter(Boolean).map(Number))];
+}
+
+/** Their descriptions. As in `mergedNotes`, a failed lookup adds nothing. */
+export async function queuedNotes(numbers, pull) {
+  const notes = [];
+  for (const number of numbers) {
+    try {
+      const pr = await pull(number);
+      notes.push(`${pr.title ?? ""}\n${pr.body ?? ""}`);
+    } catch (error) {
+      console.error(`doc drift: could not read pull request #${number} (${error.message})`);
+    }
+  }
+  return notes.join("\n");
+}
+
+const pullsFromGitHub = (sha) => fromGitHub(`commits/${sha}/pulls`);
+const pullFromGitHub = (number) => fromGitHub(`pulls/${number}`);
+
+async function fromGitHub(path) {
   const { GITHUB_API_URL = "https://api.github.com", GITHUB_REPOSITORY, GITHUB_TOKEN } = process.env;
-  const response = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/commits/${sha}/pulls`, {
+  const response = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/${path}`, {
     headers: { accept: "application/vnd.github+json", ...(GITHUB_TOKEN ? { authorization: `Bearer ${GITHUB_TOKEN}` } : {}) },
     signal: AbortSignal.timeout(20_000),
   });
@@ -134,6 +161,17 @@ function fromEvent(path) {
       changed: lines(git("diff", "--name-only", base, "HEAD")),
       range: [base, "HEAD"],
       notes: `${event.pull_request.title ?? ""}\n${event.pull_request.body ?? ""}`,
+    };
+  }
+  if (event.merge_group) {
+    const { base_sha: base, head_sha: head, head_ref: ref } = event.merge_group;
+    const queued = queuedPulls(ref, lines(git("log", "--format=%s", `${base}..${head}`)));
+    return {
+      label: `merge queue, ${queued.map((n) => `PR #${n}`).join(", ")}`,
+      changed: lines(git("diff", "--name-only", base, head)),
+      range: [base, head],
+      notes: git("log", "--format=%B", `${base}..${head}`),
+      queued,
     };
   }
   const before = event.before;
@@ -181,6 +219,9 @@ if (isMain) {
   let found = drift(rules, changed, overrides(change.notes));
   if (found.length && change.merged?.length) {
     found = drift(rules, changed, overrides(`${change.notes}\n${await mergedNotes(change.merged, pullsFromGitHub)}`));
+  }
+  if (found.length && change.queued?.length) {
+    found = drift(rules, changed, overrides(`${change.notes}\n${await queuedNotes(change.queued, pullFromGitHub)}`));
   }
   if (!found.length) {
     console.log(`doc drift: ${change.label} — ${change.changed.length} file(s) changed, every paired doc moved with its code.`);

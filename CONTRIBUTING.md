@@ -12,7 +12,7 @@ Thanks for your interest in Lantern. Bug reports, thoughtful feature proposals, 
 
 ## Checks
 
-Pull requests must pass the required `CI ok` check. It runs the applicable Frontend, Backend, Browser smoke, and Docs jobs. The separate `Code and its docs move together` Docs guard also checks pull requests. Checks for Android compilation, reader mark budgets, and dependency audits run when their paths apply. The merge queue runs applicable slower checks and reports `Queue ok` before merge. A maintainer reviews every pull request.
+Pull requests must pass the required `CI ok` check. It runs the applicable Frontend, Backend, Browser smoke, and Docs jobs. The separate `Code and its docs move together` Docs guard also checks pull requests, and holds back the merge in the queue. Checks for Android compilation, reader mark budgets, and dependency audits run when their paths apply. The merge queue runs applicable slower checks and reports `Queue ok` before merge. A maintainer reviews every pull request.
 
 Useful local checks include:
 
@@ -58,7 +58,7 @@ By contributing, you agree that your contributions are released under the reposi
 
 ## 检查
 
-PR 必须通过必需的 `CI ok` 检查，其中包含适用的 Frontend、Backend、Browser smoke 和 Docs job。独立的 `Code and its docs move together` Docs guard 也会检查 PR。Android 编译、Reader 标记预算和依赖审计会在改动涉及相应路径时运行。合并队列会运行适用的较慢检查，并在合并前报告 `Queue ok`。每个 PR 都需要维护者审查。
+PR 必须通过必需的 `CI ok` 检查，其中包含适用的 Frontend、Backend、Browser smoke 和 Docs job。独立的 `Code and its docs move together` Docs guard 也会检查 PR，在合并队列里不通过就不能合并。Android 编译、Reader 标记预算和依赖审计会在改动涉及相应路径时运行。合并队列会运行适用的较慢检查，并在合并前报告 `Queue ok`。每个 PR 都需要维护者审查。
 
 本地常用检查：
 
