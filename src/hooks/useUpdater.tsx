@@ -87,8 +87,7 @@ export function UpdaterProvider({
   children: ReactNode;
 }) {
   const [state, setState] = useState<UpdateState>({ kind: "idle" });
-  // Guards the check, not the download: a menu click while a download runs
-  // must not start a second check behind it.
+  // One check at a time. `check` itself also stays out of a running download.
   const busy = useRef(false);
   /** Wall-clock time of the next automatic check; 0 makes the launch one due. */
   const nextAutoCheckAt = useRef(0);
@@ -108,6 +107,9 @@ export function UpdaterProvider({
 
   const check = useCallback(async (manual: boolean) => {
     if (!platform.hasUpdater || !activeRef.current || busy.current) return;
+    // The app menu stays clickable during a download. A check's answer would
+    // replace the progress with a fresh offer, and a second download with it.
+    if (stateRef.current.kind === "downloading" || stateRef.current.kind === "installing") return;
     busy.current = true;
     if (manual) setState({ kind: "checking" });
     try {
