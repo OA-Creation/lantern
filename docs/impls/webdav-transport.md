@@ -152,6 +152,8 @@ shelf.
   treats a redirect as an error.
 - **No limit on the whole request** (`idle_timeout`): a large book on a slow drive may take
   long, so only 60 seconds of silence ends it.
+  A request that got no answer in that time is not sent again within `send`, as it is for
+  sync: someone is waiting. A download cut part way still gets its next try.
 - **403 is `Forbidden`, 401 is `Auth`**, so the screen can tell "no permission here" from
   "wrong password". Sync gives both the code `auth`, as before.
 
