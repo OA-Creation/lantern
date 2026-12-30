@@ -203,6 +203,24 @@ test("a running download is left alone", async () => {
   await download;
 });
 
+test("the menu's check leaves a running download alone", async () => {
+  const app = await openApp();
+  app.available = "4.3.0";
+  await app.pass(AUTO_CHECK_INTERVAL_MS);
+  let finish = () => {};
+  app.downloadGate = new Promise((yes) => { finish = yes; });
+  const download = app.value.download();
+  await app.render();
+  await app.value.check(true);
+  await app.render();
+  assert.equal(app.checks(), 2);
+  assert.equal(app.value.state.kind, "downloading");
+  finish();
+  await download;
+  await app.render();
+  assert.equal(app.value.state.kind, "ready");
+});
+
 test("a reader window never checks", async () => {
   const app = await openApp({ active: false });
   assert.equal(app.checks(), 0);
