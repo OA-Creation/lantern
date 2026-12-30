@@ -136,7 +136,8 @@ pub struct WebDavConfig {
     pub request_timeout: Duration,
     /// Give up only when nothing arrives for this long, however long the whole
     /// request takes; replaces `request_timeout`. For reading a large book
-    /// from a slow drive.
+    /// from a slow drive. A request that timed out is then not sent again:
+    /// someone is waiting for the answer.
     pub idle_timeout: Option<Duration>,
     /// Follow a download the server sends to another address (a drive's own
     /// link). Off for sync, where a redirect is an unexpected reply.
@@ -210,6 +211,8 @@ pub struct WebDavStore {
     temp_tag: String,
     request_timeout: Duration,
     retry: RetryPolicy,
+    /// Off when a person waits (`idle_timeout`): each try is a long silence.
+    retry_timeouts: bool,
     /// The server refused a `MOVE` onto an existing file (坚果云 answers
     /// 409 even with `Overwrite: T`). From then on, replacing an existing
     /// file is a direct `PUT` with `If-Match`; new files still go through a
@@ -302,6 +305,7 @@ impl WebDavStore {
                 .collect(),
             request_timeout: config.request_timeout,
             retry: config.retry,
+            retry_timeouts: config.idle_timeout.is_none(),
             move_overwrite_refused: AtomicBool::new(config.move_overwrite_refused),
             follow_redirects: config.follow_redirects,
         })
@@ -378,6 +382,7 @@ impl WebDavStore {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
+            let mut timed_out = false;
             let outcome = match build()?.send().await {
                 Ok(response) => {
                     let status = response.status();
@@ -394,13 +399,17 @@ impl WebDavStore {
                         Ok(response)
                     }
                 }
-                Err(error) => Err(network_error(&error)),
+                Err(error) => {
+                    timed_out = error.is_timeout();
+                    Err(network_error(&error))
+                }
             };
             match outcome {
                 Ok(response) => return Ok(response),
                 Err(error)
                     if error.is_transient()
                         && attempt < attempts
+                        && (self.retry_timeouts || !timed_out)
                         && (!large_body || matches!(error, RemoteError::Throttled { .. })) =>
                 {
                     let backoff = self
