@@ -87,7 +87,7 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
 - **On the pull request:** the fast Linux checks above. `ci.yaml` ends in one job, **CI ok**.
 - **In the queue** (`queue.yml`, event `merge_group`): GitHub tests main + the pull requests
   ahead + this one, once. `ci.yaml` runs again, and `queue.yml` runs the slow checks whose paths
-  the group changes. `.github/ci-paths/<check>.txt` lists each check's paths (the ones it used to
+  the group changes, plus the docs guard every time. `.github/ci-paths/<check>.txt` lists each check's paths (the ones it used to
   have under `pull_request:`); `.github/scripts/queue-select.py` matches them. It ends in one
   job, **Queue ok**.
 - **Required checks** are only `CI ok` and `Queue ok`. A workflow skipped by `paths:` reports

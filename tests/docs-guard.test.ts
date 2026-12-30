@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { drift, globToRegExp, mergedNotes, overrides, refsOnly } from "../scripts/check-doc-drift.mjs";
+import { drift, globToRegExp, mergedNotes, overrides, queuedNotes, queuedPulls, refsOnly } from "../scripts/check-doc-drift.mjs";
 import { isArchived, mapEntries, mapRows, missingFactFiles, withArchiveBanner } from "../scripts/check-docs.mjs";
 
 // Paths built in pieces, so the docs check's scan for stale `docs/…` names in code skips these fixtures.
@@ -94,4 +94,32 @@ test("on main, only the pull request a commit merged can excuse a rule", async (
   assert.equal(await excused("open", "other", "empty"), false);
   assert.equal(await excused("unreachable"), false);
   assert.equal(await excused("unreachable", "merged"), true);
+});
+
+test("the merge queue reads the descriptions of the pull requests it is about to land", async () => {
+  const ref = "refs/heads/gh-readonly-queue/main/pr-12-0123456789abcdef0123456789abcdef01234567";
+  assert.deepEqual(queuedPulls(ref, ["fix: two (#12)", 'Revert "one (#3)" (#11)', "no number"]), [12, 11]);
+  assert.deepEqual(queuedPulls(undefined, []), []);
+
+  const pull = async (number: number) => {
+    if (number === 12) return { title: "two", body: "Docs-Unchanged: release — the steps are the same" };
+    if (number === 13) return { title: "three", body: null };
+    throw new Error("HTTP 502");
+  };
+  const excused = async (...numbers: number[]) => overrides(await queuedNotes(numbers, pull)).has("release");
+  assert.equal(await excused(12), true);
+  assert.equal(await excused(13), false);
+  assert.equal(await excused(14), false);
+  assert.equal(await excused(14, 12), true);
+});
+
+// "Queue ok" is what main requires; it has to wait for the docs job and count its failure.
+test("Queue ok waits for the docs guard, which nothing in the queue can skip", async () => {
+  const { readFileSync } = await import("node:fs");
+  const queue = readFileSync(new URL("../.github/workflows/queue.yml", import.meta.url), "utf8");
+  const job = (name: string) => queue.split(/^ {2}(?=[\w-]+:$)/m).find((part) => part.startsWith(`${name}:`)) ?? "";
+  assert.match(job("docs-guard"), /if: github\.event_name == 'merge_group'/);
+  assert.doesNotMatch(job("docs-guard"), /needs:/);
+  assert.match(job("queue-ok"), /- docs-guard\n/);
+  assert.match(job("queue-ok"), /if: always\(\)/);
 });
