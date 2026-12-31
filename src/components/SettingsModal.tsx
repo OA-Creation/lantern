@@ -2008,14 +2008,14 @@ export default function SettingsModal({
           aria-modal="true"
           aria-label={t("settings.title")}
           tabIndex={-1}
-          className={`settings-scope motion-dialog surface-dialog relative flex bg-bg-page max-h-[760px] overflow-hidden ${
+          className={`settings-scope motion-dialog surface-dialog relative flex bg-bg-page max-h-[min(760px,calc(var(--app-viewport-height,100dvh)-32px))] overflow-hidden ${
             previewOpen
               ? "w-[min(780px,calc(100vw_-_32px))] xl:w-[min(1400px,calc(100vw_-_32px))]"
               : "w-[min(780px,calc(100vw_-_32px))]"
           }`}
           style={{
             height: "min(80dvh, 760px)",
-            minHeight: "min(480px, calc(100dvh - 32px))",
+            minHeight: "min(480px, calc(var(--app-viewport-height, 100dvh) - 32px))",
           }}
         >
           <div
