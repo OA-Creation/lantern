@@ -206,10 +206,11 @@ function evaluatePromptChecks(scenario, assembled) {
   return { pass: failures.length === 0, failures };
 }
 
-function evaluateResponseChecks(scenario, answerText) {
+export function evaluateResponseChecks(scenario, answerText) {
   const checks = scenario.responseChecks ?? {};
   const failures = [];
 
+  if (!answerText.trim()) failures.push("empty response");
   if (checks.jsonValid) {
     const cleaned = answerText
       .trim()
@@ -315,7 +316,9 @@ export function liveGate(results) {
     .map((r) => r.id);
   const keywordHitRate = keyworded.length ? (keyworded.length - missed.length) / keyworded.length : 1;
   const asked = results.filter((r) => Array.isArray(r.responseFailures)).length;
-  const answered = asked - errored.length;
+  // An empty answer is no answer either, but it stays in the keyword rate as a miss.
+  const empty = results.filter((r) => r.responseFailures?.includes("empty response")).map((r) => r.id);
+  const answered = asked - errored.length - empty.length;
   return {
     pass:
       excuses.length === 0 &&
@@ -329,6 +332,7 @@ export function liveGate(results) {
     leaks,
     missed,
     errored,
+    empty,
     keywordHitRate,
   };
 }
@@ -342,6 +346,7 @@ export function formatGate(gate) {
     `keyword hit rate: ${pct}% (floor ${KEYWORD_HIT_FLOOR * 100}%)${gate.missed.length ? `; missed ${gate.missed.join(", ")}` : ""}`,
     `answered: ${gate.answered} of ${gate.asked} (floor ${ANSWERED_FLOOR * 100}%)`,
     ...(gate.errored.length ? [`model call failed (left out): ${gate.errored.join(", ")}`] : []),
+    ...(gate.empty.length ? [`empty answer: ${gate.empty.join(", ")}`] : []),
   ].join("\n");
 }
 

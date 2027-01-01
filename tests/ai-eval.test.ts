@@ -9,6 +9,7 @@ import {
   classifyScenarioResult,
   computeExitCode,
   evaluateDryRunScenarios,
+  evaluateResponseChecks,
   formatTextReport,
   formatGate,
   liveGate,
@@ -235,4 +236,19 @@ test("liveGate fails when the model did not answer: a refused key is not a green
 
   assert.equal(liveGate(ids.map((id, i) => (i < 2 ? lost(id) : answered(id)))).pass, false, "two lost in ten");
   assert.equal(liveGate([]).pass, false, "nothing was asked");
+});
+
+test("an empty answer is no answer, and still counts as a keyword miss", () => {
+  assert.deepEqual(evaluateResponseChecks({ responseChecks: {} }, " \n").failures, ["empty response"]);
+  assert.equal(evaluateResponseChecks({ responseChecks: {} }, "ok").pass, true);
+
+  const ok = (id: string, keywordChecked = true) => ({ id, keywordChecked, responseFailures: [] as string[] });
+  const empty = (id: string) => ({ ...ok(id, false), responseFailures: ["empty response"] });
+  const few = Array.from({ length: 27 }, (_, i) => ok(`S${i}`));
+  const gate = liveGate([...few, ...["a", "b", "c", "d"].map(empty)]);
+  assert.equal(gate.answered, 27);
+  assert.equal(gate.pass, false, "27 of 31 is under the floor");
+
+  const miss = { ...ok("S0"), responseFailures: ["empty response", "response mentioned none of: a"] };
+  assert.equal(liveGate([miss, ...few.slice(1, 10)]).keywordHitRate, 0.9);
 });
