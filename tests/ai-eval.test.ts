@@ -10,6 +10,7 @@ import {
   computeExitCode,
   evaluateDryRunScenarios,
   formatTextReport,
+  formatGate,
   liveGate,
   summarizeResults,
   useRustPrompts,
@@ -220,4 +221,18 @@ test("liveGate holds the batch bar: no missing-context excuse, no spoiler leak, 
   const errGate = liveGate(errored);
   assert.deepEqual(errGate.errored, ["S0"]);
   assert.equal(errGate.keywordHitRate, 1, "an answer that never arrived is left out of the rate");
+  assert.equal(errGate.pass, true, "one lost answer in ten does not fail the batch");
+});
+
+test("liveGate fails when the model did not answer: a refused key is not a green batch", () => {
+  const answered = (id: string) => ({ id, responseFailures: [], keywordChecked: true });
+  const lost = (id: string) => ({ id, responseFailures: ["model call failed: HTTP 401 from x"], keywordChecked: true });
+  const ids = Array.from({ length: 10 }, (_, i) => `S${i}`);
+
+  const refused = liveGate(ids.map(lost));
+  assert.equal(refused.pass, false, "no answer at all");
+  assert.match(formatGate(refused), /FAIL[\s\S]*answered: 0 of 10/);
+
+  assert.equal(liveGate(ids.map((id, i) => (i < 2 ? lost(id) : answered(id)))).pass, false, "two lost in ten");
+  assert.equal(liveGate([]).pass, false, "nothing was asked");
 });
