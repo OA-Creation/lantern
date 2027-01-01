@@ -1871,7 +1871,7 @@ export default function SettingsModal({
           <SettingsStackContext.Provider value={isActive ? activeStackApi : secondaryStackApi}>
             {/* Web nav bar: hidden on iOS where N8 renders the fixed native Liquid Glass top bar. */}
             {!useNativeSettingsBar && (
-              <div className="relative z-10 shrink-0 pt-safe-top">
+              <div className={`relative z-10 shrink-0 ${platform.hasTitleBarInset ? "pt-titlebar" : "pt-safe-top"}`}>
                 <div className="flex items-center gap-2 px-3 pb-2.5 pt-1">
                   <button
                     type="button"
