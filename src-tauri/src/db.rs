@@ -1083,18 +1083,31 @@ impl Db {
             return;
         }
         let db = self.clone();
-        std::thread::spawn(move || loop {
+        let started = std::thread::Builder::new()
+            .name("reclaim-pages".into())
+            .spawn(move || db.reclaim_rest(crate::lifecycle::gate()));
+        if let Err(error) = started {
+            self.conn.reclaiming.store(false, Ordering::SeqCst);
+            log::warn!("db: could not start reclaiming free pages: {error}");
+        }
+    }
+
+    /// Takes a permit per batch, before the connection lock and never across
+    /// the pause: iOS kills an app it suspends in the middle of a write.
+    fn reclaim_rest(&self, gate: &crate::lifecycle::SuspensionGate) {
+        loop {
             std::thread::sleep(RECLAIM_PAUSE);
-            db.conn.yield_to_waiters();
-            match db.reclaim_batch() {
+            self.conn.yield_to_waiters();
+            let _permit = gate.permit();
+            match self.reclaim_batch() {
                 Ok(true) => {}
-                Ok(false) => break,
+                Ok(false) => return,
                 Err(error) => {
                     log::warn!("db: reclaiming free pages stopped: {error}");
-                    break;
+                    return;
                 }
             }
-        });
+        }
     }
 
     /// One background batch. `false` once nothing is left, or when a batch frees
@@ -1863,6 +1876,39 @@ mod tests {
             .query_row("SELECT lantern_lower(NULL)", [], |r| r.get(0))
             .unwrap();
         assert_eq!(null_result, None);
+    }
+
+    /// Nothing is written while the app is in the background; the rest of the
+    /// pages go once it is back.
+    #[test]
+    fn reclaiming_free_pages_waits_while_the_app_is_suspended() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE filler (data BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+                 INSERT INTO filler SELECT zeroblob(4000) FROM n;
+                 DROP TABLE filler;",
+            )
+            .unwrap();
+        let free = || free_pages(&db.conn.lock().unwrap()).unwrap();
+        let before = free();
+        assert!(before > i64::from(RECLAIM_BATCH) * 2);
+
+        let gate = crate::lifecycle::SuspensionGate::new();
+        gate.suspend();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| db.reclaim_rest(&gate));
+            std::thread::sleep(RECLAIM_PAUSE * 6);
+            let while_suspended = free();
+            gate.resume();
+            worker.join().unwrap();
+            assert_eq!(while_suspended, before);
+        });
+        assert_eq!(free(), 0);
     }
 
     #[test]
