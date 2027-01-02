@@ -3678,8 +3678,6 @@ mod tests {
         assert_eq!(watermarks(&env, "peer-A"), watermarks(&whole, "peer-A"));
     }
 
-    /// A tick cancelled before a snapshot's last chunk leaves the watermark
-    /// alone and holds the log back, as for a snapshot not read.
     #[test]
     fn a_peer_is_fully_read_only_once_its_files_are_applied() {
         let env = setup("self");
@@ -3712,6 +3710,8 @@ mod tests {
         assert!(!read("peer-A"), "a re-read is due");
     }
 
+    /// A tick cancelled before a snapshot's last chunk leaves the watermark
+    /// alone and holds the log back, as for a snapshot not read.
     #[test]
     fn a_cancelled_snapshot_apply_holds_its_log_back() {
         let env = setup_chunked("self", 2);
