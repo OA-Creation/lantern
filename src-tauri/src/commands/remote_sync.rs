@@ -391,10 +391,16 @@ pub fn start(app: &AppHandle, take_over: bool) -> AppResult<()> {
     Ok(())
 }
 
-/// Stop the transfer, if running, and forget the publish hook.
-fn stop(app: &AppHandle) {
+/// Forget the publish hook and take the running transfer, for the caller to
+/// stop.
+fn take_running(app: &AppHandle) -> Option<RemoteSyncHandle> {
     app.state::<SyncWriter>().set_on_published(None);
-    if let Some(handle) = app.state::<RemoteSyncState>().take() {
+    app.state::<RemoteSyncState>().take()
+}
+
+/// Stop the transfer, if running, after its current pass.
+fn stop(app: &AppHandle) {
+    if let Some(handle) = take_running(app) {
         handle.stop();
     }
 }
@@ -404,8 +410,7 @@ fn stop(app: &AppHandle) {
 /// empties it. Nothing is deleted on the drive. Called once sync is marked
 /// off, so a transfer about to start does not ([`RemoteSyncState::install`]).
 pub(crate) fn stop_for_reset(app: &AppHandle) {
-    app.state::<SyncWriter>().set_on_published(None);
-    if let Some(handle) = app.state::<RemoteSyncState>().take() {
+    if let Some(handle) = take_running(app) {
         handle.abort();
     }
 }
@@ -1104,22 +1109,17 @@ pub async fn remote_sync_disable(
     let mode = drive_mode(&local.0);
     // Wiring convention: stop the runner first, then drop the record, and
     // only then touch data_dir.
-    stop(&app);
-    if let (Some(account), Ok(Some(password))) = (read_account(&local.0), secrets.get(PASSWORD_KEY)) {
-        // Best effort: other devices stop listing this one.
-        if let Ok(store) = WebDavStore::new(webdav_config(&account, &password, &device.device_uuid)) {
-            let manifest = format!("devices/{}.json", device.device_uuid);
-            if let Err(e) = store.delete(&manifest, Expect::Any).await {
-                log::warn!("remote sync: could not remove this device from the drive: {}", e.code());
-            }
-            for peer in imports_leaving_the_drive(mode, &local.0) {
-                let snapshot = format!("logs/{peer}.snapshot.json");
-                if let Err(e) = store.delete(&snapshot, Expect::Any).await {
-                    log::warn!("remote sync: could not remove an imported export from the drive: {}", e.code());
-                }
-            }
+    let running = take_running(&app);
+    let store = match (read_account(&local.0), secrets.get(PASSWORD_KEY)) {
+        (Some(account), Ok(Some(password))) => {
+            WebDavStore::new(webdav_config(&account, &password, &device.device_uuid)).ok()
         }
-    }
+        _ => None,
+    };
+    // Other devices stop listing this one.
+    let mut leaving = vec![format!("devices/{}.json", device.device_uuid)];
+    leaving.extend(imports_leaving_the_drive(mode, &local.0).iter().map(|peer| format!("logs/{peer}.snapshot.json")));
+    leave_drive(running, store, &leaving).await;
     let _ = fs::remove_file(state_path(&local.0));
     if mode == Some(DriveMode::AlongsideIcloud) {
         if let Some(dir) = migration::recorded_usable_sync_dir(&local.0) {
@@ -1131,6 +1131,21 @@ pub async fn remote_sync_disable(
     forget_account(&app);
     let _ = app.emit(STATUS_EVENT, ());
     Ok(())
+}
+
+/// End the transfer, a pass under way included, then take `files` off the
+/// drive (best effort). In this order: a pass still running could send them
+/// up again, or write the transfer record the caller deletes next.
+async fn leave_drive(running: Option<RemoteSyncHandle>, store: Option<WebDavStore>, files: &[String]) {
+    if let Some(handle) = running {
+        handle.abort_and_wait().await;
+    }
+    let Some(store) = store else { return };
+    for rel in files {
+        if let Err(e) = store.delete(rel, Expect::Any).await {
+            log::warn!("remote sync: could not remove {rel} from the drive: {}", e.code());
+        }
+    }
 }
 
 /// The import snapshots that leave the drive with this device at sign-out.
@@ -1151,16 +1166,19 @@ fn imports_leaving_the_drive(mode: Option<DriveMode>, local_dir: &Path) -> Vec<S
 /// iCloud is being turned off by its own command while the drive runs
 /// alongside it: the drive goes off too (the settings screen moves to the
 /// drive with [`remote_sync_leave_icloud`] instead). First the transfer
-/// stops ([`pause_alongside`]); once iCloud is off the account is forgotten
+/// stops, a pass under way included ([`pause_alongside`]); once iCloud is off the account is forgotten
 /// ([`finish_alongside`]), and if iCloud stays on it starts again
 /// ([`resume_alongside`]). Local only. Returns whether the drive ran
 /// alongside iCloud.
-pub(crate) fn pause_alongside(app: &AppHandle) -> bool {
+pub(crate) async fn pause_alongside(app: &AppHandle) -> bool {
     let local_dir = app.state::<LocalDir>().0.clone();
     if drive_mode(&local_dir) != Some(DriveMode::AlongsideIcloud) {
         return false;
     }
-    stop(app);
+    // Ended before the heartbeat goes: a pass writes it.
+    if let Some(handle) = take_running(app) {
+        handle.abort_and_wait().await;
+    }
     if let Some(dir) = migration::recorded_usable_sync_dir(&local_dir) {
         relay::remove_heartbeat(&dir, &app.state::<DeviceIdentity>().device_uuid);
     }
@@ -1716,6 +1734,55 @@ mod tests {
         assert!(state.take().is_none());
         assert!(state.install(transfer(), || true));
         state.take().unwrap().abort();
+    }
+
+    /// Disconnecting ends the pass under way: nothing more goes over the
+    /// network, and it neither puts this device back on the drive's list nor
+    /// writes the transfer record again.
+    #[tokio::test]
+    async fn disconnecting_ends_a_pass_under_way() {
+        use crate::sync::remote::testing::{DavServer, PASSWORD, USER};
+        let server = DavServer::start().await;
+        let local = TempDir::new().unwrap();
+        let data_dir = local.path().join("cloud-sync");
+        let device_uuid = Uuid::new_v4();
+        let manifest = format!("devices/{device_uuid}.json");
+        fs::create_dir_all(data_dir.join("devices")).unwrap();
+        fs::write(data_dir.join(&manifest), b"{}").unwrap();
+        let config = WebDavConfig::new(&server.url(), USER, PASSWORD);
+        let store = WebDavStore::new(config.clone()).unwrap();
+        let transfer = Transfer::new(
+            WebDavStore::new(config.clone()).unwrap(),
+            TransferConfig {
+                device_uuid,
+                data_dir,
+                state_path: state_path(local.path()),
+                account: config.account_key(),
+                download_books: true,
+                upload_books: true,
+                also_owned: None,
+                relay: None,
+                ai_notes: false,
+            },
+        );
+        // The pass's first request is told to wait a second.
+        server.throttle_next(1, Some(1));
+        let handle = runner::spawn(&tokio::runtime::Handle::current(), transfer, RunnerConfig::default(), None);
+        for _ in 0..500 {
+            if !server.requests().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.requests().len(), 1, "the pass is waiting");
+
+        leave_drive(Some(handle), Some(store), std::slice::from_ref(&manifest)).await;
+        let _ = fs::remove_file(state_path(local.path()));
+        let sent = server.requests().len();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(server.requests().len(), sent, "nothing more was asked of the drive");
+        assert!(server.file(&format!("Lantern/{manifest}")).is_none(), "the device is not listed again");
+        assert!(!state_path(local.path()).exists());
     }
 
     #[test]

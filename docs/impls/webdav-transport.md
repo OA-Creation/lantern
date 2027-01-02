@@ -159,6 +159,8 @@ shelf.
 
 ## Wiring conventions (for packages 2, 10 and 12)
 
+- Turning sync off ends a pass under way and waits for it (`RemoteSyncHandle::abort_and_wait`)
+  before this device's manifest leaves the drive.
 - Turning sync off, switching account or folder: stop the runner, then delete the record
   file, then touch `data_dir`.
 - 重置全部数据: mark sync off, then abort the runner, a pass under way included

@@ -307,6 +307,13 @@ impl RemoteSyncHandle {
     pub fn abort(self) {
         self.task.abort();
     }
+
+    /// [`Self::abort`], and wait until the task is gone: abort alone returns
+    /// while the task may still be finishing a file operation.
+    pub async fn abort_and_wait(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
 }
 
 /// Start the task on `runtime`. `after_pass` runs after every pass that

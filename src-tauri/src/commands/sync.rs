@@ -566,7 +566,7 @@ pub(crate) fn enable_in_folder(
 pub async fn sync_disable(app: AppHandle) -> AppResult<()> {
     // The drive relays from the iCloud folder; it cannot outlive it. It
     // stops first and is forgotten only once iCloud is off.
-    let alongside = super::remote_sync::pause_alongside(&app);
+    let alongside = super::remote_sync::pause_alongside(&app).await;
     let result = disable_current(&app, None, false).await;
     if alongside {
         match &result {
