@@ -636,3 +636,72 @@ async fn a_book_given_up_waiting_for_is_woken_by_its_text() {
     shelf.run().await;
     assert!(!waits(), "done");
 }
+
+#[tokio::test]
+async fn chapters_are_prepared_again_once_other_settings_ask_for_other_notes() {
+    let _turn = context::lock_context_run_for_test().await;
+    let shelf = shelf().await;
+    let set = |key: &str, value: &str| {
+        shelf.sql(&format!(
+            "INSERT INTO settings (key, value) VALUES ('{key}', '{value}')
+             ON CONFLICT(key) DO UPDATE SET value = '{value}'"
+        ));
+    };
+    let next = || chapters::choice(&shelf.db.reader(), BOOK).unwrap().next;
+    let words = || shelf.count("SELECT COUNT(*) FROM pregloss_cache");
+    let sentences = || shelf.count("SELECT COUNT(*) FROM sentence_gloss_cache");
+    shelf.ask(&[0, 1]);
+    shelf.run().await;
+    assert_eq!((shelf.ready(), next(), words(), sentences()), (vec![0, 1], Some(3), 2, 2));
+
+    // From B1 up the notes are the same ones.
+    set("cefr_level", "C1");
+    assert!(!shelf.ask(&[0, 1]) && next() == Some(3));
+
+    set("cefr_level", "A2");
+    assert_eq!(next(), Some(1));
+    assert!(shelf.ask(&[0]));
+    assert_eq!(shelf.ready(), [1], "nobody asked for the other one");
+    assert!(shelf.run().await > 0);
+    assert_eq!((shelf.ready(), next(), words(), sentences()), (vec![0, 1], Some(2), 3, 2));
+    assert!(!shelf.ask(&[0]));
+
+    // The notes made before are still there, and cost nothing.
+    set("cefr_level", "B1");
+    assert!(!shelf.ask(&[0, 1]) && next() == Some(3));
+
+    set("language", "en");
+    set("explanation_mode", "english_by_level");
+    assert!(next() == Some(1) && shelf.ask(&[0, 1]));
+    shelf.run().await;
+    assert_eq!((next(), words(), sentences()), (Some(3), 5, 4));
+}
+
+#[tokio::test]
+async fn notes_that_cannot_be_made_again_do_not_keep_a_chapter_from_being_ready() {
+    let _turn = context::lock_context_run_for_test().await;
+    let shelf = shelf().await;
+    let next = || chapters::choice(&shelf.db.reader(), BOOK).unwrap().next;
+    // Of a text the book had before, or from another device.
+    for table in ["pregloss_cache", "sentence_gloss_cache"] {
+        shelf.sql(&format!(
+            "INSERT INTO {table} (book_id, section_index, chunk_hash, prompt_version, items_json, created_at)
+             SELECT '{BOOK}', 0, 'of-another-text', {}, '[]', 1",
+            if table == "pregloss_cache" { pregloss::PROMPT_VERSION } else { sentence_gloss::PROMPT_VERSION }
+        ));
+    }
+    shelf.sql("INSERT INTO settings (key, value) VALUES ('cefr_level', 'A2')");
+    shelf.ask(&[0]);
+    shelf.run().await;
+    assert!(next() == Some(2) && !shelf.ask(&[0]));
+
+    // Nor does a page with no English on it, in a text the book got since.
+    shelf.sql("UPDATE settings SET value = 'A1' WHERE key = 'cefr_level'");
+    assert_eq!(next(), Some(1));
+    shelf.sql("UPDATE book_chunks SET text = '12 · 34 · 56 · 78 · 90 · 12 · 34 · 56 · 78 · 90 · 12 · 34 · 56 · 78 · 90' WHERE section_index = 0");
+    assert!(next() == Some(2) && !shelf.ask(&[0]));
+
+    // A Chinese book gets no such notes, whatever it has from before.
+    shelf.sql("UPDATE book_chunks SET text = 'Call me Ishmael. Some years ago, never mind how long precisely, I thought I would sail.'; UPDATE books SET language = 'zh'");
+    assert!(next() == Some(2) && !shelf.ask(&[0]));
+}

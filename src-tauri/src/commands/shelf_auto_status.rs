@@ -1880,7 +1880,11 @@ fn aid_gaps(
 
 /// What of the reader's settings `job`'s answers are cached by.
 fn answer_settings(db: &Db, job: &str) -> Option<String> {
-    let learner = LearnerSettings::load(db);
+    answer_settings_on(&db.reader(), job)
+}
+
+fn answer_settings_on(conn: &Connection, job: &str) -> Option<String> {
+    let learner = LearnerSettings::from_conn(conn);
     if job == weave::JOB_ID {
         None
     } else if job == pregloss::JOB_ID {

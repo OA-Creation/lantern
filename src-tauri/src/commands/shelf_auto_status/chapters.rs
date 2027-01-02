@@ -127,6 +127,52 @@ fn indexed_text(conn: &Connection, book_id: &str) -> AppResult<Option<String>> {
         .filter(|text| !text.is_empty()))
 }
 
+/// Chapters that have notes, but none for the level and the language of
+/// explanation chosen now. Ready as they were, they can be asked for again; the
+/// notes they have stay. One with some such notes is not among them: rows left
+/// from a text that was replaced would keep it here for ever.
+fn outdated(conn: &Connection, book_id: &str) -> AppResult<BTreeSet<i64>> {
+    let language: Option<String> = conn
+        .query_row("SELECT language FROM books WHERE id = ?1", params![book_id], |row| row.get(0))
+        .optional()?
+        .flatten();
+    let mut outdated = BTreeSet::new();
+    for (job, table, prompt) in [
+        (pregloss::JOB_ID, "pregloss_cache", pregloss::PROMPT_VERSION),
+        (sentence_gloss::JOB_ID, "sentence_gloss_cache", sentence_gloss::PROMPT_VERSION),
+    ] {
+        if !fits_language(job, language.as_deref()) {
+            continue;
+        }
+        // A key is the settings, if they are not the usual ones, and the text's hash.
+        let settings = pregloss::variant_hash("", answer_settings_on(conn, job).as_deref());
+        let sections = conn
+            .prepare_cached(&format!(
+                "SELECT section_index FROM {table} WHERE book_id = ?1 AND prompt_version = ?2
+                 GROUP BY section_index
+                 HAVING SUM(chunk_hash = ?3 || substr(chunk_hash, instr(chunk_hash, ':') + 1)) = 0"
+            ))?
+            .query_map(params![book_id, prompt, settings], |row| row.get(0))?
+            .collect::<Result<Vec<i64>, _>>()?;
+        outdated.extend(sections);
+    }
+    // Where the text is not in English now, no such notes are made.
+    let mut text_of = conn
+        .prepare_cached("SELECT text FROM book_chunks WHERE book_id = ?1 AND section_index = ?2")?;
+    let mut english = BTreeSet::new();
+    for section in outdated {
+        let chunks = text_of
+            .query_map(params![book_id, section], |row| {
+                Ok(PreglossChunk { hash: String::new(), text: row.get(0)?, char_start: None })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if pregloss::mostly_latin(&chunks) {
+            english.insert(section);
+        }
+    }
+    Ok(english)
+}
+
 /// The whole book was asked for, and every chapter is part of it. Not while it
 /// rests.
 fn in_whole_book(conn: &Connection, book_id: &str) -> bool {
@@ -134,8 +180,9 @@ fn in_whole_book(conn: &Connection, book_id: &str) -> bool {
 }
 
 /// Ask for `sections`; whether there is anything to do. Chapters that are
-/// ready are passed over, and an order that is not at its end is added to.
-/// `sections` reads them from the index that the order is then noted for.
+/// ready are passed over, unless they are `outdated`, and an order that is not
+/// at its end is added to. `sections` reads them from the index that the order
+/// is then noted for.
 pub(super) fn ask(
     db: &Db,
     book_id: &str,
@@ -160,13 +207,16 @@ pub(super) fn ask(
         .prepare("SELECT DISTINCT section_index FROM book_chunks WHERE book_id = ?1")?
         .query_map(params![book_id], |row| row.get(0))?
         .collect::<Result<BTreeSet<i64>, _>>()?;
+    let outdated = outdated(&conn, book_id)?;
+    let ready = |section: &i64| chapters.ready.contains(section) && !outdated.contains(section);
     let wanted: Vec<i64> = sections(&conn)?
         .into_iter()
-        .filter(|section| in_book.contains(section) && !chapters.ready.contains(section))
+        .filter(|section| in_book.contains(section) && !ready(section))
         .collect();
     if wanted.is_empty() {
         return Ok(false);
     }
+    chapters.ready.retain(|section| !wanted.contains(section));
     // What the reader paused is not started by asking for something else.
     if chapters.order.has_done(CHAPTERS) || chapters.order.paused {
         chapters.asked.clear();
@@ -186,7 +236,8 @@ pub struct ChapterChoice {
     /// The last number. With less than two there is no range to choose.
     pub count: i64,
     /// Where 「接着往后」 begins: the first chapter from the one being read on
-    /// that is neither ready nor being prepared. `None` when none is left.
+    /// that is neither ready, for the settings as they are, nor being
+    /// prepared. `None` when none is left.
     pub next: Option<i64>,
 }
 
@@ -196,8 +247,10 @@ pub(super) fn choice(conn: &Connection, book_id: &str) -> AppResult<ChapterChoic
     };
     let (numbers, pages) = numbering::of_book(conn, book_id)?;
     let noted = read(conn, book_id)?.filter(|noted| noted.text == text).unwrap_or_default();
+    let outdated = outdated(conn, book_id)?;
     let taken = |section: &i64| {
-        noted.ready.contains(section) || (noted.unfinished() && noted.asked.contains(section))
+        (noted.ready.contains(section) && !outdated.contains(section))
+            || (noted.unfinished() && noted.asked.contains(section))
     };
     let reading = numbering::number_at(&numbers, pages, spoiler::reading_section(conn, book_id)?);
     let count = numbers.len() as i64;
