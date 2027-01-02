@@ -1924,6 +1924,11 @@ fn download_temp(dest: &Path) -> PathBuf {
     dest.with_file_name(format!(".{name}{DOWNLOAD_SUFFIX}"))
 }
 
+/// The file a `.<name>.lantern-dl` is an unfinished download of.
+pub(crate) fn partial_download_target(name: &std::ffi::OsStr) -> Option<&str> {
+    name.to_str()?.strip_prefix('.')?.strip_suffix(DOWNLOAD_SUFFIX)
+}
+
 /// Every file in the mirrored folders that may travel, by relative path.
 /// Removes leftover partial downloads that are no longer being resumed.
 /// In relay mode also the paths iCloud has evicted (`.name.icloud`
@@ -1958,10 +1963,7 @@ fn scan_local(
                     continue;
                 }
             }
-            if let Some(target) = name
-                .strip_prefix('.')
-                .and_then(|rest| rest.strip_suffix(DOWNLOAD_SUFFIX))
-            {
+            if let Some(target) = partial_download_target(name.as_ref()) {
                 if !partial.contains_key(&format!("{dir}/{target}")) {
                     let _ = fs::remove_file(entry.path());
                 }

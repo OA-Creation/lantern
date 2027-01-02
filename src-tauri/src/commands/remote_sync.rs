@@ -398,10 +398,12 @@ fn take_running(app: &AppHandle) -> Option<RemoteSyncHandle> {
     app.state::<RemoteSyncState>().take()
 }
 
-/// Stop the transfer, if running, after its current pass.
-fn stop(app: &AppHandle) {
+/// End the transfer, if running, a pass under way included, and wait until
+/// it is gone: left to finish, a pass would go on writing into the folder a
+/// channel switch copies from, and save its record for the next transfer.
+async fn end_transfer(app: &AppHandle) {
     if let Some(handle) = take_running(app) {
-        handle.stop();
+        handle.abort_and_wait().await;
     }
 }
 
@@ -1030,7 +1032,7 @@ pub async fn remote_sync_leave_icloud(app: AppHandle) -> AppResult<()> {
     }
     let (account, password) = recorded_sign_in(&app)?;
     // Wiring convention: stop the runner before touching data_dir.
-    stop(&app);
+    end_transfer(&app).await;
     let icloud_dir = migration::recorded_usable_sync_dir(&local_dir);
     if let Some(dir) = &icloud_dir {
         relay::remove_heartbeat(dir, &app.state::<DeviceIdentity>().device_uuid);
@@ -1070,7 +1072,7 @@ pub async fn remote_sync_add_icloud(app: AppHandle) -> AppResult<()> {
         return Err(AppError::Other("REMOTE_NOT_ALONE".into()));
     }
     let (account, password) = recorded_sign_in(&app)?;
-    stop(&app);
+    end_transfer(&app).await;
     let drive_dir = migration::recorded_usable_sync_dir(&local_dir);
     if let Err(e) = super::sync::disable_current(&app, None, true).await {
         let _ = start(&app, false);
@@ -1176,9 +1178,7 @@ pub(crate) async fn pause_alongside(app: &AppHandle) -> bool {
         return false;
     }
     // Ended before the heartbeat goes: a pass writes it.
-    if let Some(handle) = take_running(app) {
-        handle.abort_and_wait().await;
-    }
+    end_transfer(app).await;
     if let Some(dir) = migration::recorded_usable_sync_dir(&local_dir) {
         relay::remove_heartbeat(&dir, &app.state::<DeviceIdentity>().device_uuid);
     }
