@@ -590,13 +590,31 @@ struct CutKey {
     window: (Option<i64>, Option<i64>),
 }
 
-/// The chunk hashes each window was last cut into; empty for a section that
-/// is not in this job's language.
-fn cuts() -> std::sync::MutexGuard<'static, HashMap<CutKey, Vec<String>>> {
-    static CUTS: OnceLock<Mutex<HashMap<CutKey, Vec<String>>>> = OnceLock::new();
+/// A chunk's hash and where it starts in the text.
+type Cut = (String, Option<i64>);
+
+/// The chunks each window was last cut into; empty for a section that is not
+/// in this job's language.
+fn cuts() -> std::sync::MutexGuard<'static, HashMap<CutKey, Vec<Cut>>> {
+    static CUTS: OnceLock<Mutex<HashMap<CutKey, Vec<Cut>>>> = OnceLock::new();
     CUTS.get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+}
+
+/// Whether every chunk has its answer as the reader's settings stand now,
+/// placed in the text: older rows lack a start that `ensure_chunks` fills in.
+fn all_answered(db: &Db, book_id: &str, section_index: i64, cut: &[Cut]) -> AppResult<bool> {
+    let variant = cache_variant(&LearnerSettings::load(db));
+    let conn = db.reader();
+    for (hash, start) in cut {
+        let hash = variant_hash(hash, variant.as_deref());
+        match cached(&conn, book_id, section_index, &hash)? {
+            Some((_, placed)) if placed.is_some() || start.is_none() => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// The window's chunks, or `None` when there is nothing to ask for: the
@@ -624,8 +642,8 @@ fn chunks_to_fill(
             window,
         });
     let recorded = key.as_ref().and_then(|key| cuts().get(key).cloned());
-    if let Some(hashes) = recorded {
-        if count_hashes(db, book_id, section_index, &hashes)?.0 == 0 {
+    if let Some(cut) = recorded {
+        if all_answered(db, book_id, section_index, &cut)? {
             return Ok(None);
         }
     }
@@ -642,8 +660,11 @@ fn chunks_to_fill(
         window.1,
     );
     if let Some(key) = key {
-        let hashes = if mostly_latin(&chunks) {
-            chunks.iter().map(|chunk| chunk.hash.clone()).collect()
+        let cut = if mostly_latin(&chunks) {
+            chunks
+                .iter()
+                .map(|chunk| (chunk.hash.clone(), chunk.char_start))
+                .collect()
         } else {
             Vec::new()
         };
@@ -653,7 +674,7 @@ fn chunks_to_fill(
             old.database != key.database
                 || (old.book_id == key.book_id && old.source_sha256 == key.source_sha256)
         });
-        cuts.insert(key, hashes);
+        cuts.insert(key, cut);
     }
     Ok(Some(chunks))
 }
@@ -847,22 +868,12 @@ pub(crate) fn count_answers(
     if !mostly_latin(chunks) {
         return Ok((0, 0));
     }
-    let hashes: Vec<String> = chunks.iter().map(|chunk| chunk.hash.clone()).collect();
-    count_hashes(db, book_id, section_index, &hashes)
-}
-
-fn count_hashes(
-    db: &Db,
-    book_id: &str,
-    section_index: i64,
-    hashes: &[String],
-) -> AppResult<(i64, i64)> {
     let learner = LearnerSettings::load(db);
     let variant = cache_variant(&learner);
     let conn = db.reader();
     let (mut missing, mut answered) = (0, 0);
-    for hash in hashes {
-        let hash = variant_hash(hash, variant.as_deref());
+    for chunk in chunks {
+        let hash = variant_hash(&chunk.hash, variant.as_deref());
         if cached(&conn, book_id, section_index, &hash)?.is_some() {
             answered += 1;
         } else {
@@ -1199,6 +1210,17 @@ mod tests {
             .execute("DELETE FROM pregloss_cache", [])
             .unwrap();
         assert!(open(&db, &book, PASSAGE, WHOLE, Some(ANSWER)));
+    }
+
+    #[test]
+    fn an_answer_that_has_no_place_in_the_text_yet_still_gets_one() {
+        let (dir, db) = setup();
+        let book = source(&dir, Some("a"));
+        assert!(open(&db, &book, PASSAGE, WHOLE, Some(ANSWER)));
+        let sql = "UPDATE pregloss_cache SET chunk_char_start = NULL";
+        db.conn.lock().unwrap().execute(sql, []).unwrap();
+        assert!(open(&db, &book, PASSAGE, WHOLE, None));
+        assert!(!open(&db, &book, PASSAGE, WHOLE, None));
     }
 
     #[test]
