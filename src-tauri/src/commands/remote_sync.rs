@@ -21,7 +21,8 @@
 //!   (local, never synced);
 //! - the password (an app password on 坚果云): `secrets.db`, key
 //!   [`PASSWORD_KEY`]; never in `lantern.db`, the sync folder or a log;
-//! - the transfer record: `<local>/remote-sync-state.json`.
+//! - the transfer record: `<local>/remote-sync-state.json`, and the deletions
+//!   waiting to go into it: `<local>/remote-sync-deletes.json`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -38,6 +39,7 @@ use crate::secrets::Secrets;
 use crate::sync::ai_notes;
 use crate::sync::device::DeviceIdentity;
 use crate::sync::migration;
+use crate::sync::remote::deletions;
 use crate::sync::remote::relay;
 use crate::sync::remote::runner::{self, RemoteStatus, RemoteSyncHandle, RunnerConfig};
 use crate::sync::remote::store::{Expect, RemoteError, RemoteStore};
@@ -195,6 +197,12 @@ fn account_path(local_dir: &Path) -> PathBuf {
 
 pub fn state_path(local_dir: &Path) -> PathBuf {
     local_dir.join(STATE_FILE)
+}
+
+/// Drop the transfer record, and the deletions waiting to go into it.
+fn forget_record(local_dir: &Path) {
+    let _ = fs::remove_file(state_path(local_dir));
+    deletions::discard(&state_path(local_dir));
 }
 
 pub fn read_account(local_dir: &Path) -> Option<RemoteAccount> {
@@ -513,16 +521,23 @@ pub fn queue_deleted_notes<R: tauri::Runtime>(app: &AppHandle<R>, rels: Vec<Stri
     }
 }
 
-fn queue_remote_deletes<R: tauri::Runtime>(app: &AppHandle<R>, rels: Vec<String>) {
-    if rels.is_empty() {
+/// Written down before this returns (`deletions.rs`), also while no transfer
+/// runs: a quit must not lose the request. The transfer is then told.
+fn queue_remote_deletes<R: tauri::Runtime>(app: &AppHandle<R>, mut rels: Vec<String>) {
+    let local_dir = app.state::<LocalDir>().0.clone();
+    let Some(account) = read_account(&local_dir).filter(|_| !rels.is_empty()) else {
         return;
+    };
+    match deletions::add(&state_path(&local_dir), &webdav_config(&account, "", "").account_key(), &rels) {
+        Ok(()) => rels.clear(),
+        // The running transfer can still remember them.
+        Err(e) => log::warn!("remote sync: could not write down {} deletions: {e}", rels.len()),
     }
-    let state = app.state::<RemoteSyncState>();
-    let Some(handle) = state.handle.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.clone_sender()) else {
+    let Some(client) = app.state::<RemoteSyncState>().client() else {
         return;
     };
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = handle.queue_remote_delete(rels).await {
+        if let Err(e) = client.queue_remote_delete(rels).await {
             log::warn!("remote sync: could not queue deletions: {e}");
         }
     });
@@ -942,14 +957,14 @@ fn enable_alongside_icloud(sync_on: bool, on_webdav: bool, engine_running: bool,
 /// convention: before data_dir).
 fn save_account(app: &AppHandle, account: &RemoteAccount, password: &str) -> AppResult<()> {
     let local_dir = app.state::<LocalDir>().0.clone();
-    let _ = fs::remove_file(state_path(&local_dir));
+    forget_record(&local_dir);
     app.state::<Secrets>().set(PASSWORD_KEY, password)?;
     write_account(&local_dir, account)
 }
 
 fn forget_account(app: &AppHandle) {
     let local_dir = app.state::<LocalDir>().0.clone();
-    let _ = fs::remove_file(state_path(&local_dir));
+    forget_record(&local_dir);
     let _ = app.state::<Secrets>().delete(PASSWORD_KEY);
     let _ = fs::remove_file(account_path(&local_dir));
 }
@@ -1120,7 +1135,7 @@ pub async fn remote_sync_disable(
             }
         }
     }
-    let _ = fs::remove_file(state_path(&local.0));
+    forget_record(&local.0);
     if mode == Some(DriveMode::AlongsideIcloud) {
         if let Some(dir) = migration::recorded_usable_sync_dir(&local.0) {
             relay::remove_heartbeat(&dir, &device.device_uuid);
@@ -1770,5 +1785,204 @@ mod tests {
         assert!(blob_in_use(&db, &notes("unknown")).unwrap());
         assert!(!blob_in_use(&db, &notes("gone")).unwrap());
         assert!(blob_in_use(&db, "ai-notes/gone.txt").unwrap());
+    }
+
+    /// A drive device with one scanned book and its OCR copy, both on the
+    /// drive, and the transfer running.
+    async fn scanned_book_on_the_drive() -> (
+        crate::sync::remote::testing::DavServer,
+        TempDir,
+        AppHandle<tauri::test::MockRuntime>,
+        String,
+    ) {
+        let server = crate::sync::remote::testing::DavServer::start().await;
+        let (local, db, _) = drive_device();
+        insert_book(&db, "b", "books/b_11111111.pdf", None);
+        let ocr = crate::commands::ocr::assets::expected_relative_path("b", "o");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_assets (id, book_id, relative_path, content_sha256, byte_size, source_sha256,
+                     pipeline, language_profile, page_count, created_at, updated_at, updated_by_device)
+                 VALUES ('o', 'b', ?1, 'h', 1, 's', 'ocrmypdf', 'eng', 1, 1, 1, 'd')",
+                [&ocr],
+            )
+            .unwrap();
+        put(local.path(), "books/b_11111111.pdf");
+        put(local.path(), &ocr);
+
+        let account = RemoteAccount {
+            server_url: server.url(),
+            username: crate::sync::remote::testing::USER.into(),
+            ..read_account(local.path()).unwrap()
+        };
+        write_account(local.path(), &account).unwrap();
+
+        let app = tauri::test::mock_app();
+        app.manage(db);
+        app.manage(LocalDir(local.path().to_path_buf()));
+        app.manage(SyncWriter::new("d".into()));
+        app.manage(RemoteSyncState::default());
+        let app = app.handle().clone();
+        start_drive(&app, &server, local.path());
+        sync_now(&app).await;
+        assert!(server.file(&format!("Lantern/{ocr}")).is_some());
+        (server, local, app, ocr)
+    }
+
+    fn start_drive(
+        app: &AppHandle<tauri::test::MockRuntime>,
+        server: &crate::sync::remote::testing::DavServer,
+        local: &Path,
+    ) {
+        let handle = runner::spawn(
+            &tokio::runtime::Handle::current(),
+            drive_transfer(server, local),
+            RunnerConfig { local_debounce: std::time::Duration::from_millis(10), ..RunnerConfig::default() },
+            None,
+        );
+        assert!(app.state::<RemoteSyncState>().install(handle, || true));
+    }
+
+    fn drive_transfer(server: &crate::sync::remote::testing::DavServer, local: &Path) -> Transfer<WebDavStore> {
+        use crate::sync::remote::testing::{PASSWORD, USER};
+        let config = WebDavConfig::new(&server.url(), USER, PASSWORD);
+        let account = config.account_key();
+        Transfer::new(
+            WebDavStore::new(config).unwrap(),
+            TransferConfig {
+                device_uuid: uuid::Uuid::new_v4(),
+                data_dir: migration::webdav_data_dir(local),
+                state_path: state_path(local),
+                account,
+                download_books: true,
+                upload_books: true,
+                also_owned: None,
+                relay: None,
+                ai_notes: false,
+            },
+        )
+    }
+
+    async fn sync_now(app: &AppHandle<tauri::test::MockRuntime>) {
+        let client = app.state::<RemoteSyncState>().client().unwrap();
+        client.sync_now_wait().await.unwrap();
+    }
+
+    fn delete_ocr_copy(app: &AppHandle<tauri::test::MockRuntime>, all_devices: bool) -> AppResult<()> {
+        crate::commands::ocr::manager::ocr_asset_delete("o".into(), all_devices, app.clone(), app.state(), app.state())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ocr_copy_removed_from_all_devices_leaves_the_drive_and_stays_gone() {
+        let (server, local, app, ocr) = scanned_book_on_the_drive().await;
+        let on_drive = format!("Lantern/{ocr}");
+        // Another device has both files too.
+        let other = TempDir::new().unwrap();
+        fs::create_dir_all(migration::webdav_data_dir(other.path())).unwrap();
+        let mut peer = drive_transfer(&server, other.path());
+        peer.run_pass().await.unwrap();
+        let peer_copy = migration::webdav_data_dir(other.path()).join(&ocr);
+        assert!(peer_copy.exists());
+
+        delete_ocr_copy(&app, true).unwrap();
+        for _ in 0..500 {
+            if server.file(&on_drive).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(server.file(&on_drive).is_none(), "still on the drive");
+
+        // The other device, its copy untouched, does not send it up again: it
+        // is told to drop it.
+        peer.list_everything_next_pass();
+        let report = peer.run_pass().await.unwrap();
+        assert_eq!(report.removed_on_drive, [ocr.as_str()]);
+        sync_now(&app).await;
+        assert!(server.file(&on_drive).is_none());
+        assert!(!migration::webdav_data_dir(local.path()).join(&ocr).exists());
+        // The book itself stays everywhere.
+        for dir in [local.path(), other.path()] {
+            assert!(migration::webdav_data_dir(dir).join("books/b_11111111.pdf").exists());
+        }
+        assert!(server.file("Lantern/books/b_11111111.pdf").is_some());
+    }
+
+    /// The app quits before the running pass ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ocr_copy_removed_during_a_pass_stays_gone_after_a_quit() {
+        let (server, local, app, ocr) = scanned_book_on_the_drive().await;
+        server.clear_requests();
+        server.throttle_next(1, Some(20));
+        app.state::<RemoteSyncState>().with(RemoteSyncHandle::sync_now);
+        while !server.requests().iter().any(|r| r.status == 429) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        delete_ocr_copy(&app, true).unwrap();
+        app.state::<RemoteSyncState>().take().unwrap().abort();
+
+        start_drive(&app, &server, local.path());
+        sync_now(&app).await;
+        assert!(server.file(&format!("Lantern/{ocr}")).is_none(), "still on the drive");
+        assert!(!migration::webdav_data_dir(local.path()).join(&ocr).exists(), "back on this device");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ocr_copy_removed_while_no_transfer_runs_leaves_the_drive_later() {
+        let (server, local, app, ocr) = scanned_book_on_the_drive().await;
+        app.state::<RemoteSyncState>().take().unwrap().abort();
+        delete_ocr_copy(&app, true).unwrap();
+
+        start_drive(&app, &server, local.path());
+        sync_now(&app).await;
+        assert!(server.file(&format!("Lantern/{ocr}")).is_none(), "still on the drive");
+        assert!(!migration::webdav_data_dir(local.path()).join(&ocr).exists(), "back on this device");
+    }
+
+    /// Signing out drops the requests, and a file that cannot be read does
+    /// not stop sync.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_deletions_go_with_the_record_and_never_stop_sync() {
+        let (server, local, app, ocr) = scanned_book_on_the_drive().await;
+        app.state::<RemoteSyncState>().take().unwrap().abort();
+        delete_ocr_copy(&app, true).unwrap();
+        let waiting = local.path().join("remote-sync-deletes.json");
+        assert!(waiting.exists());
+        forget_record(local.path());
+        assert!(!waiting.exists());
+
+        fs::create_dir(&waiting).unwrap();
+        start_drive(&app, &server, local.path());
+        sync_now(&app).await;
+        assert!(server.file(&format!("Lantern/{ocr}")).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_an_ocr_copy_removed_from_all_devices_leaves_the_drive() {
+        let (server, local, app, ocr) = scanned_book_on_the_drive().await;
+        let on_drive = server.paths();
+        // Only this device's copy: refused here, and nothing leaves the drive.
+        assert!(delete_ocr_copy(&app, false).is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sync_now(&app).await;
+        assert!(server.file(&format!("Lantern/{ocr}")).is_some());
+
+        // A damaged row that names the book's own file.
+        {
+            let db = app.state::<Db>();
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER book_assets_immutable;
+                 UPDATE book_assets SET relative_path = 'books/b_11111111.pdf' WHERE id = 'o';",
+            )
+            .unwrap();
+        }
+        delete_ocr_copy(&app, true).unwrap();
+        assert!(migration::webdav_data_dir(local.path()).join("books/b_11111111.pdf").exists());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sync_now(&app).await;
+        assert_eq!(server.paths(), on_drive);
     }
 }

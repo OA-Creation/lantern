@@ -17,6 +17,7 @@
 // not every handle method inside it) has a caller.
 #![allow(dead_code)] // parts are wired by later packages
 
+pub mod deletions;
 pub mod library;
 pub mod paths;
 pub mod relay;

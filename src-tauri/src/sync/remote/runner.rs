@@ -395,6 +395,7 @@ async fn run<S: RemoteStore>(
                         due = Some(now);
                     }
                     Some(Command::QueueRemoteDelete(rels, reply)) => {
+                        transfer.take_waiting_deletions();
                         let result = rels.iter().try_for_each(|rel| transfer.queue_remote_delete(rel));
                         let _ = reply.send(result);
                         due = Some(due.map_or(now + config.local_debounce, |d| d.min(now + config.local_debounce)));

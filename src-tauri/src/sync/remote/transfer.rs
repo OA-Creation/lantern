@@ -74,6 +74,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
+use super::deletions;
 use super::paths::{classify, Classified, FileKind, Owner, MAX_UPLOAD_BYTES, SYNC_DIRS};
 use super::relay::{self, Home, Newer, RelayCandidate};
 use super::state::{Failure, LocalStamp, StateFile, Synced};
@@ -680,6 +681,25 @@ impl<S: RemoteStore> Transfer<S> {
         }
     }
 
+    /// Take over the deletions asked for since the last pass
+    /// (`deletions.rs`). On failure they wait there for the next one.
+    pub fn take_waiting_deletions(&mut self) {
+        let (state_path, account) = (self.config.state_path.clone(), self.config.account.clone());
+        let taken = deletions::drain(&state_path, &account, |rels| {
+            for rel in rels {
+                match self.queue_remote_delete(&rel) {
+                    Err(RemoteError::Local(e)) => return Err(e),
+                    Err(e) => log::warn!("[sync/remote] deletion refused: {e}"),
+                    Ok(()) => {}
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = taken {
+            log::warn!("[sync/remote] could not take over the waiting deletions: {e}");
+        }
+    }
+
     /// "Remove device", the one way another device's files leave the drive
     /// from here. Only the settings command calls it, never a pass. First
     /// brings that device's current log, snapshot and manifest down (so its
@@ -825,6 +845,7 @@ impl<S: RemoteStore> Transfer<S> {
     /// later.
     pub async fn run_pass(&mut self) -> RemoteResult<PassReport> {
         self.looked = false;
+        self.take_waiting_deletions();
         let result = self.pass().await;
         let before = self.state.state.in_doubt;
         let in_doubt = match &result {

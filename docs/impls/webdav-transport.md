@@ -170,8 +170,10 @@ shelf.
   record, no network), and says so when that cannot be told.
 - `own_conflict` and permanent failures must be visible, with "use this device's copy"
   (`take_over_own_files`) and "try again" (`retry_failed`); otherwise sync stops silently.
-- Deleting a book: the engine removes the local files and queues them with
-  `queue_remote_delete`. Freeing space for an on-demand book (package 10) only removes the
+- Deleting a book, or an OCR copy from all devices: the local files are removed and queued for
+  the drive. The request is written to `remote-sync-deletes.json` first (`deletions.rs`), so a
+  quit does not lose it; the next pass takes it over with `queue_remote_delete`. The file goes
+  wherever the record file goes. Freeing space for an on-demand book (package 10) only removes the
   local file; it is not queued and the drive keeps it.
 - `held_deletions` is shown as one line, "N files waiting to be deleted from the drive", with
   a confirm button that calls `confirm_deletions`.

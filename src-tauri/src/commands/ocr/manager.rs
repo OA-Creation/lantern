@@ -644,10 +644,10 @@ pub(crate) fn ocr_assets_overview(db: State<'_, Db>) -> AppResult<OcrAssetsOverv
 }
 
 #[tauri::command]
-pub(crate) fn ocr_asset_delete(
+pub(crate) fn ocr_asset_delete<R: tauri::Runtime>(
     asset_id: String,
     all_devices: bool,
-    app: AppHandle,
+    app: AppHandle<R>,
     db: State<'_, Db>,
     sync: State<'_, SyncWriter>,
 ) -> AppResult<()> {
@@ -657,6 +657,12 @@ pub(crate) fn ocr_asset_delete(
     } else {
         delete_local_asset(&db, &sync, &asset_id)?
     };
+    // The drive has a copy too, and a full pass would bring it back here. The
+    // file here is gone by now, and the transfer never fetches a queued path;
+    // one that a pass under way still brings is removed after the next pass.
+    if all_devices && is_ocr_copy(&asset) {
+        crate::commands::remote_sync::queue_deleted_blobs(&app, vec![asset.relative_path.clone()]);
+    }
     let _ = app.emit("book-assets-changed", asset.book_id);
     Ok(())
 }
@@ -698,6 +704,12 @@ fn delete_local_asset(
     Ok(asset)
 }
 
+/// Whether the row names the OCR copy it stands for, not a book's own file:
+/// only then may its file be deleted.
+fn is_ocr_copy(asset: &super::assets::BookAsset) -> bool {
+    crate::sync::validation::validate_book_asset_path(&asset.relative_path, &asset.book_id, &asset.id).is_ok()
+}
+
 fn delete_asset_all_devices(
     db: &Db,
     sync: &SyncWriter,
@@ -716,8 +728,10 @@ fn delete_asset_all_devices(
         });
         Ok(())
     })?;
-    if let Ok(path) = db.resolve_path(&asset.relative_path) {
-        let _ = fs::remove_file(path);
+    if is_ocr_copy(&asset) {
+        if let Ok(path) = db.resolve_path(&asset.relative_path) {
+            let _ = fs::remove_file(path);
+        }
     }
     Ok(asset)
 }
