@@ -462,6 +462,7 @@ fn perf_probe() {
                 query_book(&db, "synth-0001").map(|b| serde_json::to_string(&b).unwrap().len())
             });
             println!("PERF get_book cover={}KB: {took:.2}ms", cover_bytes / 1000);
+            let _jobs = sync.open_cover_queue();
             let (_, took) = time(|| sync.backfill_cover_files(&db));
             println!(
                 "PERF cover backfill scan (load every cover blob) cover={}KB x305: {took:.0}ms",

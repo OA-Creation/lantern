@@ -804,7 +804,7 @@ fn do_update_book_cover(id: &str, image_path: &str, db: &Db, sync: &SyncWriter) 
     // An unreferenced immutable file is safe to retain if the transaction
     // fails; deleting it could race another successful use of the same hash.
     result?;
-    sync.queue_cover_write(db, &id, &bytes);
+    sync.queue_cover_write(&id);
     thumbs::write_logged_replacing(
         db,
         &id,

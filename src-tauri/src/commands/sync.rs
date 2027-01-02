@@ -524,7 +524,7 @@ pub(crate) fn enable_in_folder(
     // peers, and store the engine + watcher in app state so the rest
     // of the app sees sync as on.
     sync_writer.set_log(Some(Arc::clone(&log)));
-    sync_writer.spawn_cover_writer();
+    sync_writer.spawn_cover_writer(db.clone());
     sync_writer.spawn_flush_worker(db.clone(), Arc::clone(&log));
     sync_writer.backfill_cover_files(db);
     {
@@ -694,7 +694,7 @@ pub(crate) async fn disable_current(app: &AppHandle, moved_to: Option<&str>, swi
     // `_pending_publish` nor try to drain it.
     sync_writer.set_log(None);
     sync_writer.set_should_queue(false);
-    sync_writer.set_cover_tx(None);
+    sync_writer.close_cover_queue();
     sync_writer.set_flush_tx(None);
 
     // Repoint data_dir at local now that the binary copy-back has
@@ -792,7 +792,7 @@ pub(crate) fn stop_for_reset(
         .map_err(|e| AppError::Other(format!("engine mutex: {e}")))? = None;
     sync_writer.set_log(None);
     sync_writer.set_should_queue(false);
-    sync_writer.set_cover_tx(None);
+    sync_writer.close_cover_queue();
     sync_writer.set_flush_tx(None);
     if sync::migration::is_sync_enabled(local_dir) {
         // Everything else this device wrote to the sync folder stays (other

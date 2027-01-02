@@ -596,8 +596,8 @@ fn do_insert_book(
         }));
         Ok(())
     })?;
-    if let Some(bytes) = cover_bytes {
-        sync.queue_cover_write(db, &book.id, bytes);
+    if cover_bytes.is_some() {
+        sync.queue_cover_write(&book.id);
     }
     if let (Some(path), Some(bytes)) = (cover_path.as_deref(), cover_bytes) {
         book.cover_path = Some(path.to_string());
@@ -2380,7 +2380,7 @@ pub(crate) fn do_replace_existing_book(
     cleanup.commit();
 
     if let (Some(cp), Some(bytes)) = (new_cover_path.as_deref(), cover_bytes.as_deref()) {
-        sync.queue_cover_write(db, &existing.id, bytes);
+        sync.queue_cover_write(&existing.id);
         thumbs::write_logged(db, &existing.id, cp, bytes);
     }
 
