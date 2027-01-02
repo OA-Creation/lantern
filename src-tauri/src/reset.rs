@@ -266,6 +266,8 @@ mod tests {
             br#"{"enabled":true,"data_dir":"/nowhere/icloud"}"#,
         )
         .unwrap();
+        // Or the emptied library would pass for the one that filled the drive.
+        fs::write(crate::sync::remote::own_writes::path(&dir), b"{}").unwrap();
         request(&dir).unwrap();
 
         assert!(apply_pending(&dir).unwrap());

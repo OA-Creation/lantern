@@ -62,6 +62,8 @@ struct Faults {
     nutstore_quirks: bool,
     /// PUTs whose path contains the key are answered with the status.
     reject_puts: BTreeMap<String, u16>,
+    /// Written by someone else just before the next PUT is handled.
+    write_before_put: Option<(String, Vec<u8>)>,
     /// The same for listings.
     reject_lists: BTreeMap<String, u16>,
 }
@@ -159,6 +161,11 @@ impl DavServer {
             Some(status) => faults.reject_puts.insert(fragment.to_string(), status),
             None => faults.reject_puts.remove(fragment),
         };
+    }
+
+    /// Another install writes `path` while this one is about to send.
+    pub fn write_before_next_put(&self, path: &str, bytes: &[u8]) {
+        self.shared.faults.lock().unwrap().write_before_put = Some((path.to_string(), bytes.to_vec()));
     }
 
     /// The same for every listing of a path containing `fragment`.
@@ -524,6 +531,10 @@ async fn serve(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()
             respond(&mut stream, status, &headers, body).await
         }
         "PUT" => {
+            if let Some((path, bytes)) = shared.faults.lock().unwrap().write_before_put.take() {
+                let etag = shared.next_etag();
+                shared.files.lock().unwrap().insert(path, StoredFile { bytes, etag });
+            }
             let rejected = {
                 let faults = shared.faults.lock().unwrap();
                 faults
