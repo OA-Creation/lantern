@@ -810,6 +810,12 @@ pub fn route_failure_kind(error: &AppError) -> Option<&'static str> {
         .map(AiErrorKind::as_str)
 }
 
+/// The model that gave a routed failure: the one in use when the request went
+/// out, which the reader may have changed since the caller chose it.
+pub(crate) fn route_failure_model(error: &AppError) -> Option<String> {
+    route_failure(error)?.services.pop().map(|service| service.model)
+}
+
 /// Whether `error` is a broken connection rather than an answer from the
 /// service: never connected, cut part-way, timed out, or the service failing on
 /// its side. The same request may succeed once the service can be reached

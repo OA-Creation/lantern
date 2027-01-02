@@ -30,6 +30,7 @@ pub async fn ai_reindex_book<R: tauri::Runtime>(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let id = book_id.clone();
     let submitted = jobs.submit(JobKind::ForcedIndex, &id, Priority::Waiting, move || {
+        ask_refused_again(&db, &book_id);
         let status = grounding::index::announcing_language(
             &app,
             &db,
@@ -845,6 +846,18 @@ pub fn ai_stop_book_index(book_id: String) -> AppResult<()> {
     Ok(())
 }
 
+/// The reader pressed for this one book: passages the model turned down are
+/// asked about again.
+fn ask_refused_again(db: &Db, book_id: &str) {
+    let forgotten = match db.conn.lock() {
+        Ok(conn) => grounding::paid::forget_refused(&conn, book_id),
+        Err(error) => Err(AppError::Other(error.to_string())),
+    };
+    if let Err(error) = forgotten {
+        log::warn!("refused passages of {book_id} not forgotten: {error}");
+    }
+}
+
 /// Kick off an incremental index update and return at once.
 ///
 /// Returning the result was the old shape, and it meant the promise stayed
@@ -877,6 +890,8 @@ pub fn ai_update_book_index(
     tauri::async_runtime::spawn(async move {
         // Moved in so it unregisters when the run ends, however it ends.
         let _run = run;
+        // Here and not in the run itself, which the whole-library batch shares.
+        ask_refused_again(&db, &book_id);
         let _ = run_and_report(&app, &db, &secrets, &book_id, Some(&stop)).await;
     });
     Ok(())
