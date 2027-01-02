@@ -2612,6 +2612,55 @@ fn delete_book_returns_its_pages_to_the_file() {
     );
 }
 
+/// A book too big for the part done on the spot: the file keeps shrinking in
+/// the background until nothing of it is left, and the other book is intact.
+#[test]
+fn deleting_a_big_book_returns_all_its_pages() {
+    let (dir, db) = setup();
+    insert_book(&db, "b1", "epub");
+    insert_book(&db, "b2", "epub");
+    {
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        for index in 0..6000 {
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, section_href, section_title,
+                  char_start, char_end, text, snippet, token_estimate, created_at)
+                 VALUES (?1, ?2, ?3, 0, 'c.xhtml', 'C', 0, 4096, ?4, 's', 1024, 0)",
+                params![
+                    format!("chunk-{index}"),
+                    if index % 2 == 0 { "b1" } else { "b2" },
+                    index,
+                    format!("{index} ").repeat(800)
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+    }
+    let sync = SyncWriter::new("dev-A".into());
+    do_delete_book_with_note_policy("b1", false, &db, &sync).unwrap();
+
+    let pragma = |sql: &str| -> i64 {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    };
+    let started = std::time::Instant::now();
+    while pragma("PRAGMA freelist_count") > 0 {
+        assert!(started.elapsed().as_secs() < 30, "free pages stay in the file");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(pragma("SELECT COUNT(*) FROM book_chunks WHERE book_id = 'b2'"), 3000);
+    let conn = db.conn.lock().unwrap();
+    let check: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
+    assert_eq!(check, "ok");
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+    let size = fs::metadata(dir.path().join(crate::db::DB_FILE_NAME)).unwrap().len();
+    assert_eq!(size, pages as u64 * 4096);
+}
+
 #[test]
 fn delete_book_command_persists_book_and_chat_tombstones() {
     let (_dir, db) = setup();
