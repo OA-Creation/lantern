@@ -109,6 +109,11 @@ pub struct TransferState {
     /// drive; they stay here and are not sent again. Also for `waiting.rs`.
     #[serde(default)]
     pub missing_on_drive: BTreeSet<String>,
+    /// This device's copies replace its own files on the drive whatever
+    /// version those are in: the user chose so, or the device just switched
+    /// channel. Cleared by the pass that did it.
+    #[serde(default)]
+    pub take_over: bool,
 }
 
 pub struct StateFile {

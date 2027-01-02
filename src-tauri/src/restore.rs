@@ -37,6 +37,12 @@ fn apply_pending_with(
     if !staged.is_file() {
         return Ok(false);
     }
+    // An older library must not pass for the one that wrote this device's
+    // files on the cloud drive. Gone first: without it the user is asked.
+    match fs::remove_file(crate::sync::remote::own_writes::path(local_dir)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     let stamp = crate::time::local_stamp();
     let aside = local_dir.join(ASIDE_DIR).join(stamp);
     fs::create_dir_all(&aside)?;
@@ -114,8 +120,11 @@ mod tests {
         fs::write(dir.path().join(DB_FILE_NAME), b"live").unwrap();
         fs::write(dir.path().join(format!("{DB_FILE_NAME}-wal")), b"wal").unwrap();
         fs::write(staged_path(dir.path()), b"snapshot").unwrap();
+        let own_writes = crate::sync::remote::own_writes::path(dir.path());
+        fs::write(&own_writes, b"{}").unwrap();
 
         assert!(apply_pending(dir.path()).unwrap());
+        assert!(!own_writes.exists());
         assert_eq!(
             fs::read(dir.path().join(DB_FILE_NAME)).unwrap(),
             b"snapshot"

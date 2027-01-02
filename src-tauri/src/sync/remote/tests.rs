@@ -24,7 +24,7 @@ use crate::sync::events::{BookImportPayload, EventBody};
 use crate::sync::log::{EventLog, MAX_LOG_FILE_BYTES};
 use crate::sync::replay::ReplayEngine;
 
-const A: &str = "aaaaaaaa-0000-4000-8000-00000000000a";
+pub(super) const A: &str = "aaaaaaaa-0000-4000-8000-00000000000a";
 const B: &str = "bbbbbbbb-0000-4000-8000-00000000000b";
 
 fn config(server: &DavServer) -> WebDavConfig {
@@ -38,19 +38,19 @@ fn config(server: &DavServer) -> WebDavConfig {
     config
 }
 
-fn store(server: &DavServer) -> WebDavStore {
+pub(super) fn store(server: &DavServer) -> WebDavStore {
     WebDavStore::new(config(server)).unwrap()
 }
 
-struct Device {
+pub(super) struct Device {
     _dir: TempDir,
     uuid: Uuid,
-    data: PathBuf,
-    transfer: Transfer<WebDavStore>,
+    pub(super) data: PathBuf,
+    pub(super) transfer: Transfer<WebDavStore>,
 }
 
 impl Device {
-    fn new(server: &DavServer, uuid: &str, download_books: bool) -> Device {
+    pub(super) fn new(server: &DavServer, uuid: &str, download_books: bool) -> Device {
         Device::with_config(config(server), uuid, download_books)
     }
 
@@ -111,22 +111,22 @@ impl Device {
         Device { _dir: dir, uuid: Uuid::parse_str(uuid).unwrap(), data, transfer }
     }
 
-    fn write(&self, rel: &str, bytes: &[u8]) {
+    pub(super) fn write(&self, rel: &str, bytes: &[u8]) {
         let path = self.data.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
 
-    fn read(&self, rel: &str) -> Option<Vec<u8>> {
+    pub(super) fn read(&self, rel: &str) -> Option<Vec<u8>> {
         fs::read(self.data.join(rel)).ok()
     }
 
-    fn log_rel(&self) -> String {
+    pub(super) fn log_rel(&self) -> String {
         format!("logs/{}.jsonl", self.uuid)
     }
 }
 
-fn remote(rel: &str) -> String {
+pub(super) fn remote(rel: &str) -> String {
     format!("Lantern/{rel}")
 }
 

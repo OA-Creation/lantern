@@ -22,6 +22,7 @@ transport never parses a log or snapshot; it moves bytes and checks sizes.
 | `webdav.rs` | `WebDavStore`. Upload = PUT to a hidden temporary name, check the target's fingerprint, MOVE over it (`UploadMode::Direct` is a plain PUT with `If-Match` for a server whose MOVE is unusable). Per-request retry with backoff and `Retry-After`. https only unless the user accepts plain http; the password lives only in the `Authorization` header and never in `Debug` output. |
 | `paths.rs` | Which files travel, who owns each (this device, another device, shared content), and the largest copy fetched (the engine's own read caps for logs and snapshots). Everything else, including names that fail the engine's path rules, is ignored both ways. |
 | `state.rs` | The last-synced record (remote fingerprint, local size and mtime per file) in the local app folder. Reset when the account or folder changes. |
+| `own_writes.rs` | Hashes of this device's own files as it sent them, so that it knows its own copies again. Survives signing out; removed by a reset and by restoring a backup. |
 | `transfer.rs` | One pass: three-way comparison against the record, then uploads, downloads and deletions in a fixed order. |
 | `waiting.rs` | What has not gone up yet, from the record and the folder, for the reset dialog. |
 | `runner.rs` | When passes run, and backoff after failures. |
@@ -38,11 +39,16 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
     id `TransferConfig::also_owned` claims, such as package 12's imported snapshots) go up.
     Each upload names the remote version it replaces. With no record of having written the
     remote copy (record lost, copied app folder), the remote copy is fetched and compared:
-    equal → adopted; for a log, a prefix of the local one → uploaded; anything else → own
+    equal → adopted; for a log, a prefix of the local one → uploaded; a copy this device
+    noted before sending it (`own_writes.rs`: reconnecting, an upload cut off before it was
+    recorded) → uploaded, for a log only when the own snapshot holds all its events;
+    anything else → own
     uploads stop and the pass reports `own_conflict` ("这台设备的同步文件在别处被改过");
     the user decides (`take_over_own_files`). An own log that did not only grow (checked
     against a hash of the bytes last sent) and came with no new snapshot is compared the same
-    way, so a reset local folder cannot replace the history on the drive. An own file missing
+    way, so a reset local folder cannot replace the history on the drive. An empty own log
+    (just compacted) is not sent but recorded as in step: the snapshot sent before it holds
+    what the drive's log says. A take-over is in the record until a pass has done it. An own file missing
     here is restored from the drive, never over one the engine wrote meanwhile (a hard link
     where the system allows one; Android forbids them to apps, so there it checks, then
     renames: `transfer::place_new`).
