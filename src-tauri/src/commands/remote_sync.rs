@@ -465,7 +465,7 @@ fn after_pass(app: &AppHandle, report: Option<&PassReport>) {
     end_background_task_if_done(app);
 }
 
-/// Whether a book, its source or its cover still points at `rel`. Fonts are
+/// Whether a book, its source, its cover or its OCR copy still points at `rel`. Fonts are
 /// left alone (small, and a font row may arrive after its file).
 fn blob_in_use(db: &Db, rel: &str) -> AppResult<bool> {
     if rel.starts_with("imported-fonts/") {
@@ -480,7 +480,8 @@ fn blob_in_use(db: &Db, rel: &str) -> AppResult<bool> {
         };
     }
     let used: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM books WHERE file_path = ?1 OR source_file_path = ?1 OR cover_path = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM books WHERE file_path = ?1 OR source_file_path = ?1 OR cover_path = ?1)
+             OR EXISTS(SELECT 1 FROM book_assets WHERE relative_path = ?1)",
         [rel],
         |row| row.get(0),
     )?;
@@ -1769,6 +1770,27 @@ mod tests {
         assert!(!blob_in_use(&db, "books/gone.epub").unwrap());
         assert!(!blob_in_use(&db, "covers/gone.img").unwrap());
         assert!(blob_in_use(&db, "imported-fonts/a.ttf").unwrap());
+    }
+
+    #[test]
+    fn an_ocr_copy_is_kept_while_its_book_uses_it() {
+        let (_dir, db) = test_db();
+        insert_book(&db, "b1", "books/b1.pdf", None);
+        let rel = crate::commands::ocr::assets::expected_relative_path("b1", "o");
+        assert!(!blob_in_use(&db, &rel).unwrap());
+        let run = |sql: &str, params: &[&str]| {
+            db.conn.lock().unwrap().execute(sql, rusqlite::params_from_iter(params)).unwrap();
+        };
+        run(
+            "INSERT INTO book_assets (id, book_id, relative_path, content_sha256, byte_size, source_sha256,
+                 pipeline, language_profile, page_count, created_at, updated_at, updated_by_device)
+             VALUES ('o', 'b1', ?1, 'h', 1, 's', 'ocrmypdf', 'eng', 1, 1, 1, 'd')",
+            &[&rel],
+        );
+        assert!(blob_in_use(&db, &rel).unwrap());
+        // Removed with its record, as when the OCR copy or its book goes.
+        run("DELETE FROM book_assets WHERE id = 'o'", &[]);
+        assert!(!blob_in_use(&db, &rel).unwrap());
     }
 
     #[test]
