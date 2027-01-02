@@ -949,16 +949,28 @@ fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>
 ///   book/section summaries, and relationships) for each requested book.
 /// - With `go_on = Some(true)`, 「继续」: a book that was paused as well. The
 ///   shelf also retries by itself, and must not end a pause.
+/// - With `redo = Some(true)`, the reader's own 「重试」: passages the model
+///   turned down are asked about again, as they are for the whole book.
 #[tauri::command(async)]
 pub fn retry_shelf_auto_status(
     book_ids: Vec<String>,
     whole_book: Option<bool>,
     go_on: Option<bool>,
+    redo: Option<bool>,
     app: AppHandle,
     db: State<'_, Db>,
 ) -> AppResult<()> {
     for book_id in &book_ids {
         crate::sync::validation::validate_entity_id(book_id)?;
+    }
+    if whole_book.unwrap_or(false) || redo.unwrap_or(false) {
+        let conn = db
+            .conn
+            .lock()
+            .map_err(|error| AppError::Other(error.to_string()))?;
+        for book_id in &book_ids {
+            paid::forget_refused(&conn, book_id)?;
+        }
     }
     if whole_book.unwrap_or(false) {
         let queued = queue_whole_book_inner(&db, &book_ids)?;

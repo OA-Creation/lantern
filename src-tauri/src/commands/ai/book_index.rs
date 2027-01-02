@@ -30,6 +30,13 @@ pub async fn ai_reindex_book<R: tauri::Runtime>(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let id = book_id.clone();
     let submitted = jobs.submit(JobKind::ForcedIndex, &id, Priority::Waiting, move || {
+        let forgotten = match db.conn.lock() {
+            Ok(conn) => grounding::paid::forget_refused(&conn, &book_id),
+            Err(error) => Err(AppError::Other(error.to_string())),
+        };
+        if let Err(error) = forgotten {
+            log::warn!("refused passages of {book_id} not forgotten: {error}");
+        }
         let status = grounding::index::announcing_language(
             &app,
             &db,

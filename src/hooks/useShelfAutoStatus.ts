@@ -224,11 +224,12 @@ export function listShelfAutoStatus(bookIds?: string[]): Promise<ShelfAutoStatus
 
 export function retryShelfAutoStatus(
   bookIds: string[],
-  options?: { wholeBook?: boolean },
+  options?: { wholeBook?: boolean; redo?: boolean },
 ): Promise<void> {
   if (options?.wholeBook) {
     return invoke<void>("retry_shelf_auto_status", { bookIds, wholeBook: true });
   }
+  if (options?.redo) return invoke<void>("retry_shelf_auto_status", { bookIds, redo: true });
   return invoke<void>("retry_shelf_auto_status", { bookIds });
 }
 
@@ -382,7 +383,7 @@ export function useShelfAutoStatus(): {
   const retry = useCallback(
     (bookId: string) => {
       reloadHold();
-      retryShelfAutoStatus([bookId]).catch(() => {});
+      retryShelfAutoStatus([bookId], { redo: true }).catch(() => {});
     },
     [reloadHold],
   );

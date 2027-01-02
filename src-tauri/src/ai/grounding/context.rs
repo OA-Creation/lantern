@@ -495,6 +495,37 @@ fn reuse_paid_context_lines(
     Ok(found.len())
 }
 
+impl ContextLineTask {
+    /// Where the outcome of a request that got no line is kept.
+    fn refused_key(key: &paid::Key) -> paid::Key {
+        paid::Key {
+            kind: paid::Kind::ContextLineRefused,
+            ..key.clone()
+        }
+    }
+}
+
+/// Take out the passages this model has already turned down or cut off: the
+/// same request would be paid for again and most likely end the same way.
+/// They stay without a line, so the reason is returned for the pass to report.
+fn skip_refused_passages(db: &Db, book_id: &str, tasks: &mut Vec<ContextLineTask>) -> Option<AppError> {
+    let conn = db.reader();
+    let mut reason = None;
+    tasks.retain(|task| {
+        let refused = task.key.as_ref().and_then(|key| {
+            paid::lookup(&conn, book_id, &ContextLineTask::refused_key(key))
+                .ok()
+                .flatten()
+        });
+        let Some(error) = refused else {
+            return true;
+        };
+        reason.get_or_insert(AppError::Ai(error));
+        false
+    });
+    reason
+}
+
 /// Lines written back per write transaction when they come from the cache —
 /// the index rebuild's batch size, for the same reason (`index::WRITE_BATCH`).
 const REUSE_BATCH: usize = 200;
@@ -683,6 +714,7 @@ pub fn clear_failed_context_lines(db: &Db, book_id: &str) -> AppResult<bool> {
         .conn
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?;
+    paid::forget_refused(&conn, book_id)?;
     let changed = conn.execute(
         "UPDATE book_chunks SET context_line = NULL WHERE book_id = ?1 AND context_line = ''
            AND (NOT ?2 OR EXISTS (SELECT 1 FROM book_index_state
@@ -856,6 +888,15 @@ fn apply_task_outcome(
     left: &mut Option<AppError>,
     progress: Option<super::ProgressFn<'_>>,
 ) -> AppResult<()> {
+    if let (ContextLineOutcome::Failed(error), Some(key)) = (&outcome, &key) {
+        if let (true, AppError::Ai(reason)) = (router::is_about_this_answer(error), error) {
+            let conn = db
+                .conn
+                .lock()
+                .map_err(|error| AppError::Other(error.to_string()))?;
+            paid::store_for_book(&conn, book_id, &ContextLineTask::refused_key(key), reason)?;
+        }
+    }
     match outcome {
         ContextLineOutcome::Written { cleaned, model } => {
             // Only a real line is kept: a blank is the "tried, got nothing"
@@ -1037,7 +1078,10 @@ async fn run_context_line_tasks<R: Runtime>(
 /// row end it with the last failure, and so does a failure every other chunk
 /// would meet (`router::stops_batch`). `Ok(Some(error))` is a pass that went
 /// through the whole book and left some chunks unwritten, `error` being the
-/// last reason. A blank answer is retried at once, up to
+/// last reason. A passage the model refused or cut off is remembered under its
+/// exact request and model (`paid::Kind::ContextLineRefused`) and not sent
+/// again until one of them changes or the reader asks for it
+/// (`paid::forget_refused`). A blank answer is retried at once, up to
 /// `CONTEXT_LINE_BLANK_RETRIES` times, then written as the `''` sentinel
 /// (tried, nothing usable, never retried by itself).
 ///
@@ -1150,9 +1194,10 @@ async fn write_missing_lines<R: Runtime>(
             progress(done, total);
         }
     }
+    let refused = skip_refused_passages(db, book_id, &mut tasks);
     if tasks.is_empty() {
         prune_unreferenced_context_lines(db, book_id)?;
-        return Ok(None);
+        return Ok(refused);
     }
     let target_profile = target_profile?;
     let concurrency = router::index_context_concurrency(db);
@@ -1170,7 +1215,7 @@ async fn write_missing_lines<R: Runtime>(
     )
     .await?;
     prune_unreferenced_context_lines(db, book_id)?;
-    Ok(left)
+    Ok(left.or(refused))
 }
 
 /// A real run against a real book and a real provider, kept out of the normal
@@ -2947,6 +2992,44 @@ mod tests {
         book_id: &str,
         reply: fn(usize) -> Option<&'static str>,
     ) -> (AppResult<Option<AppError>>, usize) {
+        let (secrets, profile_id, seen) = fake_service(db, reply).await;
+        let app = tauri::test::mock_app();
+        // `ensure_context_lines` sends one at a time to a local address, which
+        // the fake is; the cloud path runs side by side.
+        let tasks: Vec<ContextLineTask> = load_chunk_rows(db, book_id)
+            .unwrap()
+            .1
+            .iter()
+            .map(|row| ContextLineTask {
+                section_index: row.section_index,
+                chunk_id: row.id.clone(),
+                messages: user_messages("Title: Test", "", "", &row.text),
+                key: None,
+            })
+            .collect();
+        let total = tasks.len();
+        let outcome = run_context_line_tasks(
+            app.handle(),
+            db,
+            &secrets,
+            book_id,
+            &profile_id,
+            16,
+            tasks,
+            total,
+            &mut 0,
+            None,
+        )
+        .await;
+        (outcome, seen.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// The fake behind `run_against`, as the background service with the
+    /// model `model-a`; the last value counts the requests it got.
+    async fn fake_service(
+        db: &Db,
+        reply: fn(usize) -> Option<&'static str>,
+    ) -> (Secrets, String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use tokio::io::AsyncWriteExt;
@@ -3008,35 +3091,7 @@ mod tests {
                 params![router::BACKGROUND_PROFILE_KEY, &profile.id],
             )
             .unwrap();
-        let app = tauri::test::mock_app();
-        // `ensure_context_lines` sends one at a time to a local address, which
-        // the fake is; the cloud path runs side by side.
-        let tasks: Vec<ContextLineTask> = load_chunk_rows(db, book_id)
-            .unwrap()
-            .1
-            .iter()
-            .map(|row| ContextLineTask {
-                section_index: row.section_index,
-                chunk_id: row.id.clone(),
-                messages: user_messages("Title: Test", "", "", &row.text),
-                key: None,
-            })
-            .collect();
-        let total = tasks.len();
-        let outcome = run_context_line_tasks(
-            app.handle(),
-            db,
-            &secrets,
-            book_id,
-            &profile.id,
-            16,
-            tasks,
-            total,
-            &mut 0,
-            None,
-        )
-        .await;
-        (outcome, seen.load(Ordering::SeqCst))
+        (secrets, profile.id, seen)
     }
 
     fn insert_long_section(db: &Db, book_id: &str, chunks: i64) {
@@ -3112,6 +3167,96 @@ mod tests {
         assert_eq!(router::route_failure_kind(&left.unwrap()), Some("policy"));
         assert_eq!(asked, 12, "a refusal is not worth paying for twice");
         assert_eq!(unwritten(&db), 8);
+    }
+
+    /// Two passes over three passages in a row, as two questions about the
+    /// book make them: what each returned, and the requests after each.
+    async fn ask_twice(
+        db: &Db,
+        secrets: &Secrets,
+        seen: &std::sync::atomic::AtomicUsize,
+    ) -> Vec<(Option<&'static str>, usize)> {
+        let app = tauri::test::mock_app();
+        let mut passes = Vec::new();
+        for _ in 0..2 {
+            let left = ensure_context_lines(app.handle(), db, secrets, "again", None)
+                .await
+                .unwrap();
+            passes.push((
+                left.as_ref().and_then(router::route_failure_kind),
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+            ));
+        }
+        passes
+    }
+
+    fn insert_three_passages(db: &Db) {
+        insert_test_book_and_chunks(
+            db,
+            "again",
+            &[
+                (0, 0, "p0", "She was silent."),
+                (1, 1, "p1", "He bowed."),
+                (2, 2, "p2", "They danced."),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_passage_is_not_paid_for_again_until_something_changes() {
+        let _turn = lock_context_run_for_test().await;
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        insert_three_passages(&db);
+        let (secrets, _, seen) =
+            fake_service(&db, |n| Some(if n == 0 || n >= 3 { REFUSAL } else { ANSWER })).await;
+        assert_eq!(
+            ask_twice(&db, &secrets, &seen).await,
+            [(Some("policy"), 3), (Some("policy"), 3)]
+        );
+        assert_eq!(unwritten(&db), 1);
+
+        // The reader asks again.
+        paid::forget_refused(&db.conn.lock().unwrap(), "again").unwrap();
+        assert_eq!(
+            ask_twice(&db, &secrets, &seen).await,
+            [(Some("policy"), 4), (Some("policy"), 4)]
+        );
+
+        let change = |sql: &str| db.conn.lock().unwrap().execute(sql, []).unwrap();
+        change("UPDATE ai_profiles SET model = 'model-b'");
+        assert_eq!(ask_twice(&db, &secrets, &seen).await[1], (Some("policy"), 5));
+        change("UPDATE book_chunks SET text = 'She spoke.' WHERE id = 'p0'");
+        assert_eq!(ask_twice(&db, &secrets, &seen).await[1], (Some("policy"), 6));
+    }
+
+    #[tokio::test]
+    async fn a_passage_cut_off_every_time_is_not_paid_for_again() {
+        const CUT_OFF: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Well\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+        let _turn = lock_context_run_for_test().await;
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        insert_three_passages(&db);
+        let (secrets, _, seen) =
+            fake_service(&db, |n| Some(if n < 3 { CUT_OFF } else { ANSWER })).await;
+        assert_eq!(
+            ask_twice(&db, &secrets, &seen).await,
+            [(Some("protocol"), 5), (Some("protocol"), 5)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_is_tried_again_on_the_next_pass() {
+        let _turn = lock_context_run_for_test().await;
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        insert_three_passages(&db);
+        let (secrets, _, seen) = fake_service(&db, |n| (n != 0).then_some(ANSWER)).await;
+        assert_eq!(
+            ask_twice(&db, &secrets, &seen).await,
+            [(Some("interrupted"), 3), (None, 4)]
+        );
+        assert_eq!(unwritten(&db), 0);
     }
 
     #[tokio::test]

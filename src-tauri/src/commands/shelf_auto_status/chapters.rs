@@ -173,6 +173,7 @@ pub(super) fn ask(
     }
     chapters.asked.extend(wanted);
     chapters.new_order();
+    paid::forget_refused(&conn, book_id)?;
     write(&conn, book_id, &chapters)?;
     Ok(true)
 }

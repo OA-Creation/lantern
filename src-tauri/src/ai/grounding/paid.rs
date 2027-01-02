@@ -34,6 +34,8 @@ use crate::error::AppResult;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     ContextLine,
+    /// Why no context line came of a request: `output` is the error.
+    ContextLineRefused,
     Summary,
     PersonAliases,
     Relations,
@@ -46,6 +48,7 @@ impl Kind {
     pub(crate) fn as_db(self) -> &'static str {
         match self {
             Self::ContextLine => "context_line",
+            Self::ContextLineRefused => "context_line_refused",
             Self::Summary => "summary",
             Self::PersonAliases => "person_aliases",
             Self::Relations => "relations",
@@ -236,6 +239,14 @@ pub(crate) fn store_for_book(
     if on_shelf {
         store(conn, book_id, key, output)?;
     }
+    Ok(())
+}
+
+/// The reader asked for the book's passages again: forget which ones the model
+/// turned down. Never for a run that starts by itself, which would pay for
+/// the same refusals again.
+pub(crate) fn forget_refused(conn: &Connection, book_id: &str) -> AppResult<()> {
+    keep_only(conn, book_id, Kind::ContextLineRefused, &[])?;
     Ok(())
 }
 
