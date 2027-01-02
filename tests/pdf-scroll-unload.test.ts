@@ -10,35 +10,9 @@ import test from "node:test";
 import {
   buildHeadlessChromeArgs, findHeadlessChromium, spawnHeadlessChrome, stopHeadlessChrome,
 } from "./headless-chrome-helper.ts";
+import { longPdf } from "./long-pdf-fixture.ts";
 
 const PAGES = 120;
-
-// A PDF with one line of The Wind in the Willows (1908, public domain) a page.
-function longPdf(): Buffer {
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    `<< /Type /Pages /Kids [${Array.from({ length: PAGES }, (_, i) => `${4 + i * 2} 0 R`).join(" ")}] /Count ${PAGES} >>`,
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-  ];
-  for (let i = 0; i < PAGES; i += 1) {
-    const text = `BT /F1 14 Tf 20 300 Td (${i + 1}. The Mole had been working very hard) Tj ET`;
-    objects.push(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + i * 2} 0 R >>`,
-      `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
-    );
-  }
-  let out = "%PDF-1.4\n";
-  const offsets = objects.map((body, i) => {
-    const at = out.length;
-    out += `${i + 1} 0 obj\n${body}\nendobj\n`;
-    return at;
-  });
-  const xref = out.length;
-  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
-    + offsets.map(at => `${String(at).padStart(10, "0")} 00000 n \n`).join("")
-    + `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return Buffer.from(out, "latin1");
-}
 
 // Runs in the page, on the real foliate-view and PDF.js.
 async function exercise() {
@@ -163,7 +137,7 @@ async function exercise() {
 test("a long scrolled PDF keeps only nearby pages", { timeout: 90000 }, async t => {
   const userDataDir = await mkdtemp(join(tmpdir(), "lantern-pdf-unload-"));
   const results = new EventEmitter();
-  const pdf = longPdf();
+  const pdf = longPdf(PAGES);
   const types: Record<string, string> = { ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css" };
   const server = createServer(async (req, res) => {
     const { pathname } = new URL(req.url!, "http://localhost");
