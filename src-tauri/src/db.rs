@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, Once, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
 
@@ -329,6 +329,8 @@ pub struct ConnMutex {
     conn: Mutex<Connection>,
     waiters: AtomicUsize,
     foreground_waiters: AtomicUsize,
+    /// A thread is already handing free pages back (`reclaim_rest_in_background`).
+    reclaiming: AtomicBool,
     /// Tests only: who took the lock last, and when (see `lock_trace`).
     #[cfg(test)]
     holder: Mutex<Option<(&'static std::panic::Location<'static>, Instant)>>,
@@ -339,12 +341,21 @@ pub struct ConnMutex {
 /// foreground write is short, so this is rarely reached.
 const YIELD_TO_WAITERS_MAX: Duration = Duration::from_millis(100);
 
+/// Pages (4 KB each) one background batch gives back, and the pause after it.
+const RECLAIM_BATCH: u32 = 200;
+const RECLAIM_PAUSE: Duration = Duration::from_millis(50);
+
+fn free_pages(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))
+}
+
 impl ConnMutex {
     pub fn new(conn: Connection) -> Self {
         Self {
             conn: Mutex::new(conn),
             waiters: AtomicUsize::new(0),
             foreground_waiters: AtomicUsize::new(0),
+            reclaiming: AtomicBool::new(false),
             #[cfg(test)]
             holder: Mutex::new(None),
         }
@@ -1031,9 +1042,8 @@ impl Db {
     /// The cap is what keeps this cheap enough to call inline: the work is
     /// proportional to the pages actually moved, not to the size of the
     /// database, so it stays sub-millisecond however large the library grows.
-    /// A delete that frees more than the cap simply leaves the remainder for
-    /// the next call — free pages are reused in the meantime, so nothing is
-    /// lost by deferring.
+    /// Returns how many free pages are left; a delete that frees more than the
+    /// cap hands the remainder to `reclaim_rest_in_background`.
     ///
     /// Under WAL the truncation reaches the main file at the next checkpoint,
     /// so the size on disk can lag the call by a few seconds. Forcing a
@@ -1044,11 +1054,15 @@ impl Db {
     /// A no-op on a database still in the default auto-vacuum mode, which is
     /// every database that has not yet been through
     /// `ensure_incremental_autovacuum`.
-    pub fn reclaim_free_pages(&self, max_pages: u32) -> AppResult<()> {
+    pub fn reclaim_free_pages(&self, max_pages: u32) -> AppResult<i64> {
         let conn = self
             .conn
             .lock()
             .map_err(|error| AppError::Other(error.to_string()))?;
+        Self::reclaim_on(&conn, max_pages)
+    }
+
+    fn reclaim_on(conn: &Connection, max_pages: u32) -> AppResult<i64> {
         // This pragma releases one page per step, so it has to be driven to
         // completion rather than executed. `execute_batch` steps a statement
         // once, which would quietly reclaim a single page and report success —
@@ -1056,7 +1070,51 @@ impl Db {
         let mut statement = conn.prepare(&format!("PRAGMA incremental_vacuum({max_pages})"))?;
         let mut rows = statement.query([])?;
         while rows.next()?.is_some() {}
-        Ok(())
+        Ok(free_pages(conn)?)
+    }
+
+    /// Hand back every free page that is left, a small batch at a time with a
+    /// pause in between, so a reader's write waits for one batch at most. Each
+    /// batch is its own transaction: quitting halfway only leaves the rest free
+    /// for reuse until the next delete. One thread per database; a delete that
+    /// arrives while it runs is covered by it.
+    pub fn reclaim_rest_in_background(&self) {
+        if self.conn.reclaiming.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let db = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(RECLAIM_PAUSE);
+            db.conn.yield_to_waiters();
+            match db.reclaim_batch() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    log::warn!("db: reclaiming free pages stopped: {error}");
+                    break;
+                }
+            }
+        });
+    }
+
+    /// One background batch. `false` once nothing is left, or when a batch frees
+    /// nothing (a database not in incremental mode) or fails. The flag is
+    /// cleared before the lock is let go, so a later delete starts a new thread.
+    fn reclaim_batch(&self) -> AppResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|error| AppError::Other(error.to_string()))?;
+        let result = free_pages(&conn)
+            .map_err(AppError::from)
+            .and_then(|before| {
+                let left = Self::reclaim_on(&conn, RECLAIM_BATCH)?;
+                Ok(left > 0 && left < before)
+            });
+        if !matches!(result, Ok(true)) {
+            self.conn.reclaiming.store(false, Ordering::SeqCst);
+        }
+        result
     }
 
     /// Current schema version, read from the migration runner state. Returns

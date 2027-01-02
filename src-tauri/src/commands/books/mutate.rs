@@ -391,11 +391,15 @@ pub(crate) fn do_delete_book_with_note_policy(
     // FTS index alone run to about a megabyte — so this is the one path where
     // leaving the freed pages in the file is visible to the user. Post-commit
     // because `incremental_vacuum` cannot run inside a transaction. 1000 pages
-    // caps one call at 4 MB; deleting a bigger book leaves the rest to the
-    // next delete. Best-effort: the book is already gone, and failing to
+    // caps the part done here at 4 MB; the rest of a bigger book follows in
+    // small background batches. Best-effort: the book is already gone, and failing to
     // shrink the file is not a reason to report the delete as failed.
-    if let Err(error) = db.reclaim_free_pages(1000) {
-        log::warn!("db: reclaiming pages after deleting book {id} failed: {error}");
+    match db.reclaim_free_pages(1000) {
+        Ok(0) => {}
+        Ok(_) => db.reclaim_rest_in_background(),
+        Err(error) => {
+            log::warn!("db: reclaiming pages after deleting book {id} failed: {error}");
+        }
     }
 
     // The row is already gone, so the blobs are best-effort too. A path that
