@@ -1771,4 +1771,140 @@ mod tests {
         assert!(!blob_in_use(&db, &notes("gone")).unwrap());
         assert!(blob_in_use(&db, "ai-notes/gone.txt").unwrap());
     }
+
+    /// A drive device with one scanned book and its OCR copy, both on the
+    /// drive, and the transfer running.
+    async fn scanned_book_on_the_drive() -> (
+        crate::sync::remote::testing::DavServer,
+        TempDir,
+        AppHandle<tauri::test::MockRuntime>,
+        String,
+    ) {
+        let server = crate::sync::remote::testing::DavServer::start().await;
+        let (local, db, _) = drive_device();
+        insert_book(&db, "b", "books/b_11111111.pdf", None);
+        let ocr = crate::commands::ocr::assets::expected_relative_path("b", "o");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_assets (id, book_id, relative_path, content_sha256, byte_size, source_sha256,
+                     pipeline, language_profile, page_count, created_at, updated_at, updated_by_device)
+                 VALUES ('o', 'b', ?1, 'h', 1, 's', 'ocrmypdf', 'eng', 1, 1, 1, 'd')",
+                [&ocr],
+            )
+            .unwrap();
+        put(local.path(), "books/b_11111111.pdf");
+        put(local.path(), &ocr);
+
+        let handle = runner::spawn(
+            &tokio::runtime::Handle::current(),
+            drive_transfer(&server, local.path()),
+            RunnerConfig { local_debounce: std::time::Duration::from_millis(10), ..RunnerConfig::default() },
+            None,
+        );
+        let state = RemoteSyncState::default();
+        assert!(state.install(handle, || true));
+        let app = tauri::test::mock_app();
+        app.manage(db);
+        app.manage(LocalDir(local.path().to_path_buf()));
+        app.manage(SyncWriter::new("d".into()));
+        app.manage(state);
+        let app = app.handle().clone();
+        sync_now(&app).await;
+        assert!(server.file(&format!("Lantern/{ocr}")).is_some());
+        (server, local, app, ocr)
+    }
+
+    fn drive_transfer(server: &crate::sync::remote::testing::DavServer, local: &Path) -> Transfer<WebDavStore> {
+        use crate::sync::remote::testing::{PASSWORD, USER};
+        let config = WebDavConfig::new(&server.url(), USER, PASSWORD);
+        let account = config.account_key();
+        Transfer::new(
+            WebDavStore::new(config).unwrap(),
+            TransferConfig {
+                device_uuid: uuid::Uuid::new_v4(),
+                data_dir: migration::webdav_data_dir(local),
+                state_path: state_path(local),
+                account,
+                download_books: true,
+                upload_books: true,
+                also_owned: None,
+                relay: None,
+                ai_notes: false,
+            },
+        )
+    }
+
+    async fn sync_now(app: &AppHandle<tauri::test::MockRuntime>) {
+        let client = app.state::<RemoteSyncState>().client().unwrap();
+        client.sync_now_wait().await.unwrap();
+    }
+
+    fn delete_ocr_copy(app: &AppHandle<tauri::test::MockRuntime>, all_devices: bool) -> AppResult<()> {
+        crate::commands::ocr::manager::ocr_asset_delete("o".into(), all_devices, app.clone(), app.state(), app.state())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ocr_copy_removed_from_all_devices_leaves_the_drive_and_stays_gone() {
+        let (server, local, app, ocr) = scanned_book_on_the_drive().await;
+        let on_drive = format!("Lantern/{ocr}");
+        // Another device has both files too.
+        let other = TempDir::new().unwrap();
+        fs::create_dir_all(migration::webdav_data_dir(other.path())).unwrap();
+        let mut peer = drive_transfer(&server, other.path());
+        peer.run_pass().await.unwrap();
+        let peer_copy = migration::webdav_data_dir(other.path()).join(&ocr);
+        assert!(peer_copy.exists());
+
+        delete_ocr_copy(&app, true).unwrap();
+        for _ in 0..500 {
+            if server.file(&on_drive).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(server.file(&on_drive).is_none(), "still on the drive");
+
+        // The other device, its copy untouched, does not send it up again: it
+        // is told to drop it.
+        peer.list_everything_next_pass();
+        let report = peer.run_pass().await.unwrap();
+        assert_eq!(report.removed_on_drive, [ocr.as_str()]);
+        sync_now(&app).await;
+        assert!(server.file(&on_drive).is_none());
+        assert!(!migration::webdav_data_dir(local.path()).join(&ocr).exists());
+        // The book itself stays everywhere.
+        for dir in [local.path(), other.path()] {
+            assert!(migration::webdav_data_dir(dir).join("books/b_11111111.pdf").exists());
+        }
+        assert!(server.file("Lantern/books/b_11111111.pdf").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_an_ocr_copy_removed_from_all_devices_leaves_the_drive() {
+        let (server, local, app, ocr) = scanned_book_on_the_drive().await;
+        let on_drive = server.paths();
+        // Only this device's copy: refused here, and nothing leaves the drive.
+        assert!(delete_ocr_copy(&app, false).is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sync_now(&app).await;
+        assert!(server.file(&format!("Lantern/{ocr}")).is_some());
+
+        // A damaged row that names the book's own file.
+        {
+            let db = app.state::<Db>();
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER book_assets_immutable;
+                 UPDATE book_assets SET relative_path = 'books/b_11111111.pdf' WHERE id = 'o';",
+            )
+            .unwrap();
+        }
+        delete_ocr_copy(&app, true).unwrap();
+        assert!(migration::webdav_data_dir(local.path()).join("books/b_11111111.pdf").exists());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sync_now(&app).await;
+        assert_eq!(server.paths(), on_drive);
+    }
 }
