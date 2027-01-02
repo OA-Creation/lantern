@@ -18,7 +18,7 @@ Find the row for your change and read those docs before writing code. You do not
 | Settings screens | [`.claude/rules/ui.md`](.claude/rules/ui.md) "Settings rows"; [`docs/impls/settings-redesign.md`](docs/impls/settings-redesign.md) | `scripts/check-settings-selection.mjs`; `npm run smoke:ci` (hint overflow) |
 | Icons | `src/components/icons.ts` | ESLint (`no-restricted-imports`) |
 | User-facing text, names of things | [`docs/design/copy.md`](docs/design/copy.md); "Engineering Conventions" below | `npm run check:design`; `tests/i18n-keys.test.ts` |
-| Code that differs by OS | "Platform differences" below; `src/services/platform.ts`; `src-tauri/src/platform/mod.rs` | ESLint; `scripts/check-platform-cfg.mjs` |
+| Code that differs by OS | `src/services/platform.ts`; `src-tauri/src/platform/mod.rs` | ESLint; `scripts/check-platform-cfg.mjs` |
 | Sync wire format, events, snapshots, settings that sync | "Sync format versions" below; `src-tauri/src/sync/compat.rs` | `compat_fingerprint_matches_the_wire_shape`; `sync-compat-fixtures.yml` |
 | Credentials, API keys, AI-service sync | CLAUDE.md "Sensitive data"; [`docs/impls/credential-sync.md`](docs/impls/credential-sync.md) | Docs guard (`scripts/doc-drift.json`) |
 | Database migrations, export files, backups | "Compatibility (from v4.0.0)" below | `cargo test`; `sync-compat-fixtures.yml` |
@@ -51,7 +51,7 @@ Frontend: React 19, TypeScript, Tailwind CSS 4, Vite, React Router. Backend: Tau
 | `src/pages/` · `components/` · `hooks/` · `i18n/` | Screens; shared UI incl. `settings/` sections and `ui/` primitives; data hooks; translation JSON |
 | `src-tauri/src/commands/` · `sync/` · `mcp/` · `ai/` | Tauri commands; iCloud sync engine; MCP server; AI providers |
 | `design/lantern-desktop.pen` | Pencil design source — keep UI aligned with it when a node is referenced |
-| `docs/features/` · `impls/` · `guide/` · `roadmap/` · `arch/` | Specs, implementation plans, guides, milestones, architecture; shipped items move to each dir's `archive/`, then `npm run check:docs -- --fix` repoints the links the move broke |
+| `docs/features/` · `impls/` · `guide/` · `roadmap/` · `arch/` | Specs, implementation plans, guides, milestones, architecture; shipped items move to each dir's `archive/` |
 
 ## Working Copy
 
@@ -95,11 +95,10 @@ Understand the problem first — read the task and the code it touches, trace th
 
 - Follow existing local patterns; keep changes scoped to the request; no unrelated refactors.
 - Use structured APIs and parsers over ad hoc string manipulation. Comments: rare, intent-only.
-- Keep `src/i18n/en.json` and `zh.json` in sync, inserting new keys at their alphabetical position; never hardcode user-facing strings.
+- Insert new keys in `src/i18n/en.json` and `zh.json` at their alphabetical position; never hardcode user-facing strings.
 - Only one session edits `src/pages/Reader.tsx` at a time; topics that touch the same file run one after another.
 - Use `ROW_CONTROL_WIDTH` / `ROW_CONTROL_WIDTH_COMPACT` for settings row controls, not local width literals.
 - Sync and file-copy changes are data-safety sensitive: never repoint storage or disable sync until required local files are actually reachable.
-- **Platform differences live in one place per side.** Frontend: only `src/services/platform.ts` reads the OS (plugin-os, `navigator.userAgent`/`platform`); everything else asks it for a capability such as `platform.syncMethod` (ESLint enforces it). Rust: per-OS branches (`cfg(target_os …)`, `target_vendor`, `unix`, `windows`, `desktop`, `mobile`) go in `src-tauri/src/platform/` behind ordinary functions; `scripts/check-platform-cfg.mjs` (in `npm run lint`) fails a new one elsewhere, and `scripts/platform-cfg-allowlist.json` lists the older files still to move, with counts that only go down.
 - **Never reach into `public/foliate-js/` with `import()`.** Vite copies `/public` verbatim and never runs it through a plugin, but a dynamic `import()` of a variable specifier gets rewritten to `xxx.js?import`, which bypasses the static-file middleware and 404s in dev. The CSP is `script-src 'self'`, so inline scripts, `eval`, `new Function` and `blob:` URLs are all unavailable as workarounds. The one path that satisfies both is a same-origin `<script type="module" src>`: `public/foliate-js/lantern-modules.js` is the bridge that imports those modules by literal path and hangs them on `globalThis.__lanternFoliateModules`, and `src/pages/reader/foliate-modules.ts` loads it. To use another module from there, add it to the bridge's import list. (This shipped as a book-opening outage once; `epubcfi.js` had been failing silently the whole time because `highlight-ranges.ts` swallowed the error.) Related principle worth keeping: a garnish feature must never be able to stop a book from opening — footnote-module load failure now logs a diagnostic and moves on.
 - **Reader loops create no `Range`.** A live `Range` slows every later DOM mutation in the chapter, so inside a per-word or per-mark loop reuse one `Range` or work with offsets. `scripts/perf/budgets.mjs` caps Ranges per page turn and per lookup, and the Reader marks gate runs it on changes under `src/pages/reader/`.
 - **Under the write lock, only SQL.** File reads, hashing, parsing, network and waiting on other locks happen before taking the single write connection, never while holding it; a long hold shows up as foreground waits (`read_pool_waits`).
