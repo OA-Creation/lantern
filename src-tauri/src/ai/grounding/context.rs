@@ -496,24 +496,31 @@ fn reuse_paid_context_lines(
 }
 
 impl ContextLineTask {
-    /// Where the outcome of a request that got no line is kept.
-    fn refused_key(key: &paid::Key) -> paid::Key {
+    /// Where the outcome of a request that got no line from `model` is kept.
+    fn refused_key(key: &paid::Key, model: String) -> paid::Key {
         paid::Key {
             kind: paid::Kind::ContextLineRefused,
-            ..key.clone()
+            input_sha256: key.input_sha256.clone(),
+            model,
         }
     }
 }
 
 /// Take out the passages this model has already turned down or cut off: the
 /// same request would be paid for again and most likely end the same way.
-/// They stay without a line, so the reason is returned for the pass to report.
-fn skip_refused_passages(db: &Db, book_id: &str, tasks: &mut Vec<ContextLineTask>) -> Option<AppError> {
+/// They stay without a line, so the reason is returned for the pass to report,
+/// with their chunk ids.
+fn skip_refused_passages(
+    db: &Db,
+    book_id: &str,
+    tasks: &mut Vec<ContextLineTask>,
+) -> (Option<AppError>, Vec<String>) {
     let conn = db.reader();
     let mut reason = None;
+    let mut skipped = Vec::new();
     tasks.retain(|task| {
         let refused = task.key.as_ref().and_then(|key| {
-            paid::lookup(&conn, book_id, &ContextLineTask::refused_key(key))
+            paid::lookup(&conn, book_id, &ContextLineTask::refused_key(key, key.model.clone()))
                 .ok()
                 .flatten()
         });
@@ -521,9 +528,10 @@ fn skip_refused_passages(db: &Db, book_id: &str, tasks: &mut Vec<ContextLineTask
             return true;
         };
         reason.get_or_insert(AppError::Ai(error));
+        skipped.push(task.chunk_id.clone());
         false
     });
-    reason
+    (reason, skipped)
 }
 
 /// Lines written back per write transaction when they come from the cache —
@@ -889,12 +897,15 @@ fn apply_task_outcome(
     progress: Option<super::ProgressFn<'_>>,
 ) -> AppResult<()> {
     if let (ContextLineOutcome::Failed(error), Some(key)) = (&outcome, &key) {
-        if let (true, AppError::Ai(reason)) = (router::is_about_this_answer(error), error) {
+        let model = router::is_about_this_answer(error)
+            .then(|| router::route_failure_model(error))
+            .flatten();
+        if let (Some(model), AppError::Ai(reason)) = (model, error) {
             let conn = db
                 .conn
                 .lock()
                 .map_err(|error| AppError::Other(error.to_string()))?;
-            paid::store_for_book(&conn, book_id, &ContextLineTask::refused_key(key), reason)?;
+            paid::store_for_book(&conn, book_id, &ContextLineTask::refused_key(key, model), reason)?;
         }
     }
     match outcome {
@@ -1194,7 +1205,7 @@ async fn write_missing_lines<R: Runtime>(
             progress(done, total);
         }
     }
-    let refused = skip_refused_passages(db, book_id, &mut tasks);
+    let (refused, skipped) = skip_refused_passages(db, book_id, &mut tasks);
     if tasks.is_empty() {
         prune_unreferenced_context_lines(db, book_id)?;
         return Ok(refused);
@@ -1215,7 +1226,18 @@ async fn write_missing_lines<R: Runtime>(
     )
     .await?;
     prune_unreferenced_context_lines(db, book_id)?;
-    Ok(left.or(refused))
+    if left.is_some() || refused.is_none() {
+        return Ok(left);
+    }
+    // Nothing failed this time. What was turned down before is the reason for
+    // the gaps only where it is all of them: a switch turned off or an index
+    // rebuilt part-way leaves passages nobody asked about.
+    let (_, rows) = load_chunk_rows(db, book_id)?;
+    let explained = pending_rows(&rows)
+        .iter()
+        .filter(|row| only.is_none_or(|section| row.section_index == section))
+        .all(|row| skipped.contains(&row.id));
+    Ok(refused.filter(|_| explained))
 }
 
 /// A real run against a real book and a real provider, kept out of the normal
@@ -3228,6 +3250,65 @@ mod tests {
         assert_eq!(ask_twice(&db, &secrets, &seen).await[1], (Some("policy"), 5));
         change("UPDATE book_chunks SET text = 'She spoke.' WHERE id = 'p0'");
         assert_eq!(ask_twice(&db, &secrets, &seen).await[1], (Some("policy"), 6));
+    }
+
+    #[tokio::test]
+    async fn an_old_refusal_does_not_pass_off_an_unfinished_pass_as_done() {
+        let _turn = lock_context_run_for_test().await;
+        for cut_short in [
+            "INSERT INTO settings (key, value) VALUES ('auto_analysis_enabled_grounding_context', 'false')
+             ON CONFLICT(key) DO UPDATE SET value = 'false'",
+            "UPDATE book_chunks SET id = 'rebuilt-' || id WHERE id NOT LIKE 'rebuilt-%'",
+        ] {
+            let directory = tempfile::TempDir::new().unwrap();
+            let db = Db::init(directory.path()).unwrap();
+            insert_three_passages(&db);
+            let (secrets, _, seen) =
+                fake_service(&db, |n| Some(if n == 0 { REFUSAL } else { ANSWER })).await;
+            ask_twice(&db, &secrets, &seen).await;
+            let sql = |sql: &str| db.conn.lock().unwrap().execute_batch(sql).unwrap();
+            sql("UPDATE book_chunks SET context_line = NULL;
+                 DELETE FROM ai_result_cache WHERE kind = 'context_line'");
+            let app = tauri::test::mock_app();
+            let interrupt = |_: usize, _: usize| sql(cut_short);
+            let left = ensure_context_lines(app.handle(), &db, &secrets, "again", Some(&interrupt))
+                .await
+                .unwrap();
+            assert!(left.is_none(), "{cut_short}");
+            assert!(unwritten(&db) > 1, "{cut_short}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_kept_under_the_model_that_gave_it() {
+        let _turn = lock_context_run_for_test().await;
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        insert_three_passages(&db);
+        let (secrets, profile_id, _) = fake_service(&db, |_| Some(REFUSAL)).await;
+        // The pass was planned with another model than the profile has now.
+        let key = |model: &str| paid::Key {
+            kind: paid::Kind::ContextLine,
+            input_sha256: "input".into(),
+            model: model.into(),
+        };
+        let tasks = vec![ContextLineTask {
+            section_index: 0,
+            chunk_id: "p0".into(),
+            messages: user_messages("Title: Test", "", "", "She was silent."),
+            key: Some(key("model-before")),
+        }];
+        let app = tauri::test::mock_app();
+        run_context_line_tasks(
+            app.handle(), &db, &secrets, "again", &profile_id, 1, tasks, 1, &mut 0, None,
+        )
+        .await
+        .unwrap();
+        let kept = |model: &str| {
+            let key = ContextLineTask::refused_key(&key(model), model.into());
+            paid::lookup(&db.reader(), "again", &key).unwrap().is_some()
+        };
+        assert!(kept("model-a") && !kept("model-before"));
     }
 
     #[tokio::test]
