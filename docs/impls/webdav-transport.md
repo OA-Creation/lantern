@@ -159,8 +159,10 @@ shelf.
 
 ## Wiring conventions (for packages 2, 10 and 12)
 
-- Turning sync off, switching account or folder: stop the runner, then delete the record
-  file, then touch `data_dir`.
+- Turning sync off, switching account, folder or channel: end the runner, a pass under way
+  included, and wait for it (`RemoteSyncHandle::abort_and_wait`); then take this device's
+  manifest off the drive when it leaves, delete the record file, and only then touch
+  `data_dir`. An unfinished `.<name>.lantern-dl` is not copied back to the local library.
 - 重置全部数据: mark sync off, then abort the runner, a pass under way included
   (`remote_sync::stop_for_reset`). `start` checks that sync is still on under the lock that
   holds the handle, so a transfer starting meanwhile is not kept. The next launch deletes

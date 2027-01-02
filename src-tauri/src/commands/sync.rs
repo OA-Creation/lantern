@@ -19,6 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+use crate::sync::remote::transfer::partial_download_target;
 use crate::sync::activity::{self, Channel, Phase, SyncActivity};
 use crate::sync::device::DeviceIdentity;
 use crate::sync::log::EventLog;
@@ -566,7 +567,7 @@ pub(crate) fn enable_in_folder(
 pub async fn sync_disable(app: AppHandle) -> AppResult<()> {
     // The drive relays from the iCloud folder; it cannot outlive it. It
     // stops first and is forgotten only once iCloud is off.
-    let alongside = super::remote_sync::pause_alongside(&app);
+    let alongside = super::remote_sync::pause_alongside(&app).await;
     let result = disable_current(&app, None, false).await;
     if alongside {
         match &result {
@@ -1177,8 +1178,9 @@ fn count_copy_entries(src: &Path) -> AppResult<usize> {
     }
     let mut total = 0usize;
     for entry in fs::read_dir(src)? {
-        let _ = entry?;
-        total += 1;
+        if partial_download_target(&entry?.file_name()).is_none() {
+            total += 1;
+        }
     }
     Ok(total)
 }
@@ -1302,6 +1304,10 @@ fn copy_dir_contents_with_progress(
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
+        // Part of a drive download that was cut off: not a book.
+        if partial_download_target(&name).is_some() {
+            continue;
+        }
         if is_icloud_placeholder(&name) {
             // A stray file named `.icloud` names nothing to bring back: skip
             // it rather than abort the whole copy-back.
@@ -1696,6 +1702,20 @@ mod tests {
         copy_dir_contents(&src, &dst).unwrap();
         assert!(dst.join("a.epub").exists());
         assert!(src.join("a.epub").exists(), "copy must not delete source");
+    }
+
+    #[test]
+    fn copy_back_leaves_partial_drive_downloads_behind() {
+        let tmp = TempDir::new().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.epub"), b"a").unwrap();
+        fs::write(src.join(".b.epub.lantern-dl"), b"half").unwrap();
+
+        assert_eq!(count_copy_entries(&src).unwrap(), 1);
+        copy_dir_contents(&src, &dst).unwrap();
+        let copied: Vec<_> = fs::read_dir(&dst).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(copied, ["a.epub"]);
     }
 
     #[test]
