@@ -20,7 +20,7 @@
 - **Frontend:** React 19, TypeScript, Tailwind CSS 4, Vite, React Router
 - **EPUB rendering:** foliate-js (vendored in `/public/foliate-js/` — edit in place, see its `LANTERN.md`)
 - **i18n:** i18next + react-i18next (`src/i18n/en.json`, `src/i18n/zh.json`)
-- **Icons:** Phosphor, imported only through `src/components/icons.ts` (thin ink lines, one weight; `AiMark` is the assistant's mark, not sparkles)
+- **Icons:** Phosphor (thin ink lines, one weight; `AiMark` is the assistant's mark, not sparkles)
 - **CI:** GitHub Actions — `ci.yaml` (pushes to `main`, PRs and the merge queue), `queue.yml` (slow Linux/Windows/Android checks, merge queue only; GitHub Mac CI is paused with `MAC_CI_ENABLED` off, daily macOS builds/headless tests run locally in isolated worktrees via `mac-ci-turn`, and real-window UI tests are run by hand in a Tart VM), `release.yml` & `ios-testflight.yml` (tag-triggered cloud builds/signing for all four platforms, unaffected by `MAC_CI_ENABLED`), `release-tag.yml` (one-click release: tags on GitHub, then runs `release.yml`)
 
 ## Project Layout
@@ -79,6 +79,5 @@ docs/
   under a sync key that never leaves the user's devices. Locally they still live in `secrets.db`.
   OAuth tokens never sync. Do not add a credential-bearing column, file, or sync event to
   `lantern.db`, and never put a credential in the library sync folder in plaintext.
-- All user-facing strings must use i18n keys — never hardcode English text in components.
 - **UI rules** (type scale, settings rows, light/dark scopes) are in [`.claude/rules/ui.md`](.claude/rules/ui.md). Claude Code loads it when it reads frontend files; read it before changing anything a reader sees.
 - AI streaming uses per-request event channels via Tauri event emitter.
