@@ -21,7 +21,8 @@
 //!   (local, never synced);
 //! - the password (an app password on 坚果云): `secrets.db`, key
 //!   [`PASSWORD_KEY`]; never in `lantern.db`, the sync folder or a log;
-//! - the transfer record: `<local>/remote-sync-state.json`.
+//! - the transfer record: `<local>/remote-sync-state.json`, and the deletions
+//!   waiting to go into it: `<local>/remote-sync-deletes.json`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -38,6 +39,7 @@ use crate::secrets::Secrets;
 use crate::sync::ai_notes;
 use crate::sync::device::DeviceIdentity;
 use crate::sync::migration;
+use crate::sync::remote::deletions;
 use crate::sync::remote::relay;
 use crate::sync::remote::runner::{self, RemoteStatus, RemoteSyncHandle, RunnerConfig};
 use crate::sync::remote::store::{Expect, RemoteError, RemoteStore};
@@ -195,6 +197,12 @@ fn account_path(local_dir: &Path) -> PathBuf {
 
 pub fn state_path(local_dir: &Path) -> PathBuf {
     local_dir.join(STATE_FILE)
+}
+
+/// Drop the transfer record, and the deletions waiting to go into it.
+fn forget_record(local_dir: &Path) {
+    let _ = fs::remove_file(state_path(local_dir));
+    deletions::discard(&state_path(local_dir));
 }
 
 pub fn read_account(local_dir: &Path) -> Option<RemoteAccount> {
@@ -513,16 +521,23 @@ pub fn queue_deleted_notes<R: tauri::Runtime>(app: &AppHandle<R>, rels: Vec<Stri
     }
 }
 
-fn queue_remote_deletes<R: tauri::Runtime>(app: &AppHandle<R>, rels: Vec<String>) {
-    if rels.is_empty() {
+/// Written down before this returns (`deletions.rs`), also while no transfer
+/// runs: a quit must not lose the request. The transfer is then told.
+fn queue_remote_deletes<R: tauri::Runtime>(app: &AppHandle<R>, mut rels: Vec<String>) {
+    let local_dir = app.state::<LocalDir>().0.clone();
+    let Some(account) = read_account(&local_dir).filter(|_| !rels.is_empty()) else {
         return;
+    };
+    match deletions::add(&state_path(&local_dir), &webdav_config(&account, "", "").account_key(), &rels) {
+        Ok(()) => rels.clear(),
+        // The running transfer can still remember them.
+        Err(e) => log::warn!("remote sync: could not write down {} deletions: {e}", rels.len()),
     }
-    let state = app.state::<RemoteSyncState>();
-    let Some(handle) = state.handle.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.clone_sender()) else {
+    let Some(client) = app.state::<RemoteSyncState>().client() else {
         return;
     };
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = handle.queue_remote_delete(rels).await {
+        if let Err(e) = client.queue_remote_delete(rels).await {
             log::warn!("remote sync: could not queue deletions: {e}");
         }
     });
@@ -942,14 +957,14 @@ fn enable_alongside_icloud(sync_on: bool, on_webdav: bool, engine_running: bool,
 /// convention: before data_dir).
 fn save_account(app: &AppHandle, account: &RemoteAccount, password: &str) -> AppResult<()> {
     let local_dir = app.state::<LocalDir>().0.clone();
-    let _ = fs::remove_file(state_path(&local_dir));
+    forget_record(&local_dir);
     app.state::<Secrets>().set(PASSWORD_KEY, password)?;
     write_account(&local_dir, account)
 }
 
 fn forget_account(app: &AppHandle) {
     let local_dir = app.state::<LocalDir>().0.clone();
-    let _ = fs::remove_file(state_path(&local_dir));
+    forget_record(&local_dir);
     let _ = app.state::<Secrets>().delete(PASSWORD_KEY);
     let _ = fs::remove_file(account_path(&local_dir));
 }
@@ -1120,7 +1135,7 @@ pub async fn remote_sync_disable(
             }
         }
     }
-    let _ = fs::remove_file(state_path(&local.0));
+    forget_record(&local.0);
     if mode == Some(DriveMode::AlongsideIcloud) {
         if let Some(dir) = migration::recorded_usable_sync_dir(&local.0) {
             relay::remove_heartbeat(&dir, &device.device_uuid);
@@ -1797,23 +1812,37 @@ mod tests {
         put(local.path(), "books/b_11111111.pdf");
         put(local.path(), &ocr);
 
-        let handle = runner::spawn(
-            &tokio::runtime::Handle::current(),
-            drive_transfer(&server, local.path()),
-            RunnerConfig { local_debounce: std::time::Duration::from_millis(10), ..RunnerConfig::default() },
-            None,
-        );
-        let state = RemoteSyncState::default();
-        assert!(state.install(handle, || true));
+        let account = RemoteAccount {
+            server_url: server.url(),
+            username: crate::sync::remote::testing::USER.into(),
+            ..read_account(local.path()).unwrap()
+        };
+        write_account(local.path(), &account).unwrap();
+
         let app = tauri::test::mock_app();
         app.manage(db);
         app.manage(LocalDir(local.path().to_path_buf()));
         app.manage(SyncWriter::new("d".into()));
-        app.manage(state);
+        app.manage(RemoteSyncState::default());
         let app = app.handle().clone();
+        start_drive(&app, &server, local.path());
         sync_now(&app).await;
         assert!(server.file(&format!("Lantern/{ocr}")).is_some());
         (server, local, app, ocr)
+    }
+
+    fn start_drive(
+        app: &AppHandle<tauri::test::MockRuntime>,
+        server: &crate::sync::remote::testing::DavServer,
+        local: &Path,
+    ) {
+        let handle = runner::spawn(
+            &tokio::runtime::Handle::current(),
+            drive_transfer(server, local),
+            RunnerConfig { local_debounce: std::time::Duration::from_millis(10), ..RunnerConfig::default() },
+            None,
+        );
+        assert!(app.state::<RemoteSyncState>().install(handle, || true));
     }
 
     fn drive_transfer(server: &crate::sync::remote::testing::DavServer, local: &Path) -> Transfer<WebDavStore> {
@@ -1879,6 +1908,55 @@ mod tests {
             assert!(migration::webdav_data_dir(dir).join("books/b_11111111.pdf").exists());
         }
         assert!(server.file("Lantern/books/b_11111111.pdf").is_some());
+    }
+
+    /// The app quits before the running pass ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ocr_copy_removed_during_a_pass_stays_gone_after_a_quit() {
+        let (server, local, app, ocr) = scanned_book_on_the_drive().await;
+        server.clear_requests();
+        server.throttle_next(1, Some(20));
+        app.state::<RemoteSyncState>().with(RemoteSyncHandle::sync_now);
+        while !server.requests().iter().any(|r| r.status == 429) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        delete_ocr_copy(&app, true).unwrap();
+        app.state::<RemoteSyncState>().take().unwrap().abort();
+
+        start_drive(&app, &server, local.path());
+        sync_now(&app).await;
+        assert!(server.file(&format!("Lantern/{ocr}")).is_none(), "still on the drive");
+        assert!(!migration::webdav_data_dir(local.path()).join(&ocr).exists(), "back on this device");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ocr_copy_removed_while_no_transfer_runs_leaves_the_drive_later() {
+        let (server, local, app, ocr) = scanned_book_on_the_drive().await;
+        app.state::<RemoteSyncState>().take().unwrap().abort();
+        delete_ocr_copy(&app, true).unwrap();
+
+        start_drive(&app, &server, local.path());
+        sync_now(&app).await;
+        assert!(server.file(&format!("Lantern/{ocr}")).is_none(), "still on the drive");
+        assert!(!migration::webdav_data_dir(local.path()).join(&ocr).exists(), "back on this device");
+    }
+
+    /// Signing out drops the requests, and a file that cannot be read does
+    /// not stop sync.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_deletions_go_with_the_record_and_never_stop_sync() {
+        let (server, local, app, ocr) = scanned_book_on_the_drive().await;
+        app.state::<RemoteSyncState>().take().unwrap().abort();
+        delete_ocr_copy(&app, true).unwrap();
+        let waiting = local.path().join("remote-sync-deletes.json");
+        assert!(waiting.exists());
+        forget_record(local.path());
+        assert!(!waiting.exists());
+
+        fs::create_dir(&waiting).unwrap();
+        start_drive(&app, &server, local.path());
+        sync_now(&app).await;
+        assert!(server.file(&format!("Lantern/{ocr}")).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]
