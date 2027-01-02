@@ -23,13 +23,14 @@
 //! `Debug` on [`WebDavConfig`] prints it as `***`, no error message carries a
 //! header, and nothing in this module logs a request's headers.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use quick_xml::events::Event as XmlEvent;
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, LINK, LOCATION};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 
 use super::store::{
@@ -63,9 +64,12 @@ const PROPFIND_BODY: &str = concat!(
     r#"</d:prop></d:propfind>"#
 );
 
-/// A PROPFIND reply larger than this is refused. A `Depth: 1` listing of
+/// A listing larger than this, all its pages together, is refused. A `Depth: 1` listing of
 /// `books/` with a few thousand entries is well under 2 MB.
 const MAX_PROPFIND_BYTES: usize = 16 * 1024 * 1024;
+
+/// A listing in more pages than this is taken for one that never ends.
+const MAX_PROPFIND_PAGES: usize = 1000;
 
 /// A download is sent on at most this many times.
 const MAX_REDIRECTS: u32 = 5;
@@ -436,13 +440,52 @@ impl WebDavStore {
         }
     }
 
+    /// What is at `path`, and with `depth` "1" what is directly inside it.
+    ///
+    /// A drive may answer with part of a folder and name the next part in a
+    /// `Link: <address>; rel="next"` header (坚果云 sends at most 750 entries
+    /// at a time). All parts are read: callers take a name that is not in the
+    /// list for a file that is not on the drive, so a listing that cannot be
+    /// read to its end is an error, never a shorter list.
     pub(super) async fn propfind(
         &self,
         path: &str,
         is_dir: bool,
         depth: &'static str,
     ) -> RemoteResult<Option<Vec<Listed>>> {
-        let url = self.url(path, is_dir);
+        let mut url = self.url(path, is_dir);
+        let mut asked = HashSet::from([url.clone()]);
+        let mut left = MAX_PROPFIND_BYTES;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        loop {
+            let (mut page, next, size) = match self.propfind_page(&url, depth, left).await? {
+                Some(page) => page,
+                None if asked.len() == 1 => return Ok(None),
+                // The folder was there a moment ago.
+                None => return Err(RemoteError::Interrupted("a page of the listing is gone".into())),
+            };
+            left -= size;
+            page.retain(|item| seen.insert(item.path.clone()));
+            out.append(&mut page);
+            let Some(next) = next.filter(|_| depth != "0") else {
+                return Ok(Some(out));
+            };
+            url = self.next_page(&url, &next)?;
+            if asked.len() >= MAX_PROPFIND_PAGES || !asked.insert(url.clone()) {
+                return Err(RemoteError::Protocol("the listing does not end".into()));
+            }
+        }
+    }
+
+    /// One reply of a listing, the address of the next one when there is more,
+    /// and the reply's size.
+    async fn propfind_page(
+        &self,
+        url: &Url,
+        depth: &'static str,
+        cap: usize,
+    ) -> RemoteResult<Option<(Vec<Listed>, Option<String>, usize)>> {
         let method = Method::from_bytes(b"PROPFIND").expect("valid method");
         let response = self
             .send(|| {
@@ -458,10 +501,29 @@ impl WebDavStore {
             StatusCode::NOT_FOUND => return Ok(None),
             status => return Err(status_error(status)),
         }
-        let body = read_capped(response, MAX_PROPFIND_BYTES).await?;
+        let next = next_link(response.headers());
+        let body = read_capped(response, cap).await?;
+        let size = body.len();
         let text = String::from_utf8(body)
             .map_err(|_| RemoteError::Protocol("PROPFIND reply is not UTF-8".into()))?;
-        parse_multistatus(&text).map(Some)
+        Ok(Some((parse_multistatus(&text)?, next, size)))
+    }
+
+    /// The address of a listing's next page. Only on the drive itself, as the
+    /// password goes with it. A drive behind a proxy may call itself http:
+    /// the page is then asked for the way the drive was.
+    fn next_page(&self, from: &Url, link: &str) -> RemoteResult<Url> {
+        let refused = || RemoteError::Protocol("the listing goes on at an unusable address".into());
+        let mut next = from.join(link).map_err(|_| refused())?;
+        if next.scheme() == "http" && self.root.scheme() == "https" && next.host() == self.root.host() {
+            next.set_scheme("https").map_err(|_| refused())?;
+            next.set_port(self.root.port()).map_err(|_| refused())?;
+        }
+        next.set_fragment(None);
+        if next.origin() != self.root.origin() {
+            return Err(refused());
+        }
+        Ok(next)
     }
 
     async fn delete_raw(&self, path: &str) -> RemoteResult<()> {
@@ -972,6 +1034,50 @@ fn raw_path(href: &str) -> String {
     }
 }
 
+/// The address of the `rel="next"` link in the `Link` headers (RFC 8288), as
+/// written. Addresses and quoted values may hold commas and semicolons.
+fn next_link(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(LINK)
+        .iter()
+        .filter_map(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .find_map(next_link_in)
+}
+
+fn next_link_in(header: &str) -> Option<String> {
+    let mut rest = header;
+    while let Some((_, after)) = rest.split_once('<') {
+        let (address, params) = after.split_once('>')?;
+        // A `,` outside quotes ends this link, a `;` outside them a parameter.
+        let (mut quoted, mut end, mut parts) = (false, params.len(), Vec::new());
+        let mut from = 0;
+        for (at, c) in params.char_indices() {
+            match c {
+                '"' => quoted = !quoted,
+                ';' if !quoted => {
+                    parts.push(&params[from..at]);
+                    from = at + 1;
+                }
+                ',' if !quoted => {
+                    end = at;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        parts.push(&params[from..end]);
+        let is_next = parts.iter().filter_map(|param| param.split_once('=')).any(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("rel")
+                && value.trim().trim_matches('"').split_whitespace().any(|rel| rel.eq_ignore_ascii_case("next"))
+        });
+        if is_next {
+            return Some(address.trim().to_string());
+        }
+        rest = &params[end..];
+    }
+    None
+}
+
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     headers
         .get("Retry-After")
@@ -1091,6 +1197,41 @@ mod tests {
         let plain = listed[2].entry.as_ref().unwrap();
         assert_eq!(plain.etag, None);
         assert_eq!(plain.fingerprint(), "m:7:Wed, 03 Dec 2026 10:00:01 GMT");
+    }
+
+    #[test]
+    fn finds_the_next_link() {
+        let next = |values: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(LINK, HeaderValue::from_static(value));
+            }
+            next_link(&headers)
+        };
+        assert_eq!(next(&[r#"</dav/a?mk=1>; rel="next""#]).as_deref(), Some("/dav/a?mk=1"));
+        assert_eq!(next(&["</a>;REL=Next"]).as_deref(), Some("/a"));
+        assert_eq!(next(&[r#"</a>; rel="last next"; title="x""#]).as_deref(), Some("/a"));
+        assert_eq!(
+            next(&[r#"</p,1;x>; rel="prev"; title="a, <b>; rel=next", </n,2>; title="c;d"; rel="next""#]).as_deref(),
+            Some("/n,2")
+        );
+        assert_eq!(next(&[r#"</p>; rel="prev""#, r#"</n>; rel="next""#]).as_deref(), Some("/n"));
+        assert_eq!(next(&[r#"</p>; rel="prev""#, "nonsense", "<open"]), None);
+        assert_eq!(next(&[]), None);
+    }
+
+    #[test]
+    fn the_next_page_is_on_the_drive_itself() {
+        let store = WebDavStore::new(WebDavConfig::new("https://dav.example.com/dav/", "u", "p")).unwrap();
+        let from = store.url("books", true);
+        let next = |link: &str| store.next_page(&from, link).map(String::from);
+        let books = "https://dav.example.com/dav/Lantern/books/?mk=2";
+        for link in ["?mk=2", "/dav/Lantern/books/?mk=2", books, "http://dav.example.com/dav/Lantern/books/?mk=2"] {
+            assert_eq!(next(link).unwrap(), books, "{link}");
+        }
+        for link in ["https://evil.example/dav/?mk=2", "//evil.example/", "https://dav.example.com:8443/", "file:///x"] {
+            assert!(matches!(next(link), Err(RemoteError::Protocol(_))), "{link}");
+        }
     }
 
     #[test]

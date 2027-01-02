@@ -59,6 +59,10 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
 - **"Missing" never means "delete".** Missing here → download; missing on the drive →
   upload (or, for content unchanged here since it was in step, nothing: the engine is about to
   remove it). The transfer never deletes a local file; the engine does, from tombstones.
+- **A listing is whole or an error.** A drive may list a folder in parts (坚果云: 750 entries)
+  and name the next one in `Link: <…>; rel="next"`; all are read, only from the drive's own
+  address. A file the listing lacks is asked for by name before it is reported in
+  `removed_on_drive`: after the pass's own work, at most 20 per pass.
 - **Remote deletions come only from the queue** (`queue_remote_delete`), fed by the engine
   (a removed book's files, the own manifest when sync is turned off) and package 12. Another
   device's files cannot be queued. More than 5 queued deletions, or more than 10 % of the
