@@ -2607,3 +2607,79 @@ async fn the_lookup_before_the_ai_brings_notes_from_the_drive() {
     ai_notes_look(engine, Some(handle.clone_sender()), &db, "drive", || true).await;
     assert_eq!(rows(), 2);
 }
+
+/// 坚果云 lists a folder 750 entries at a time.
+#[tokio::test]
+async fn a_folder_listed_in_pages_is_read_to_the_end() {
+    let server = DavServer::start().await;
+    server.page_listings(750);
+    for i in 0..1600 {
+        server.put_file(&remote(&format!("books/b{i:04}.epub")), b"book");
+    }
+    let listed = store(&server).list("books").await.unwrap().unwrap();
+    let names: std::collections::BTreeSet<_> = listed.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!((listed.len(), names.len()), (1600, 1600));
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn a_listing_that_breaks_off_is_an_error_and_not_a_shorter_list() {
+    let server = DavServer::start().await;
+    server.page_listings(2);
+    for i in 0..5 {
+        server.put_file(&remote(&format!("books/b{i}.epub")), b"book");
+    }
+    let store = store(&server);
+    for status in [404, 400, 500] {
+        server.reject_next_pages(Some(status));
+        assert!(store.list("books").await.is_err(), "{status}");
+    }
+    server.reject_next_pages(None);
+    assert_eq!(store.list("books").await.unwrap().unwrap().len(), 5);
+    server.endless_pages();
+    assert!(matches!(store.list("books").await, Err(RemoteError::Protocol(_))));
+}
+
+/// What is past the first page is neither missing from another device nor
+/// taken for removed.
+#[tokio::test]
+async fn files_past_the_first_page_arrive_and_stay() {
+    let server = DavServer::start().await;
+    server.page_listings(2);
+    let mut a = Device::new(&server, A, true);
+    a.write(&a.log_rel(), b"1\n");
+    for i in 0..5 {
+        a.write(&format!("books/b{i}_11111111.epub"), b"book");
+    }
+    a.transfer.run_pass().await.unwrap();
+    let mut b = Device::new(&server, B, true);
+    b.transfer.run_pass().await.unwrap();
+    for device in [&mut a, &mut b] {
+        device.transfer.list_everything_next_pass();
+        let report = device.transfer.run_pass().await.unwrap();
+        assert!(report.removed_on_drive.is_empty() && !report.changed_anything(), "{report:?}");
+        for i in 0..5 {
+            assert_eq!(device.read(&format!("books/b{i}_11111111.epub")).unwrap(), b"book");
+        }
+    }
+
+    // A pass that cannot read the rest says nothing about it.
+    server.reject_next_pages(Some(500));
+    a.transfer.list_everything_next_pass();
+    assert!(a.transfer.run_pass().await.is_err());
+}
+
+/// A drive that cuts a listing short without saying so.
+#[tokio::test]
+async fn a_file_missing_from_the_listing_is_asked_for_before_it_counts_as_removed() {
+    let server = DavServer::start().await;
+    let mut a = Device::new(&server, A, true);
+    a.write("books/here_11111111.epub", b"book");
+    a.write("books/gone_22222222.epub", b"book");
+    a.transfer.run_pass().await.unwrap();
+    server.unlist(&remote("books/here_11111111.epub"));
+    server.remove(&remote("books/gone_22222222.epub"));
+    a.transfer.list_everything_next_pass();
+    let report = a.transfer.run_pass().await.unwrap();
+    assert_eq!(report.removed_on_drive, ["books/gone_22222222.epub"]);
+}

@@ -64,6 +64,14 @@ struct Faults {
     reject_puts: BTreeMap<String, u16>,
     /// The same for listings.
     reject_lists: BTreeMap<String, u16>,
+    /// Listings hold at most this many entries, and say where the rest is.
+    page_size: Option<usize>,
+    /// Pages after the first are answered with the status.
+    reject_next_pages: Option<u16>,
+    /// The next page is always the same one.
+    endless_pages: bool,
+    /// Files listings leave out although they are there.
+    unlisted: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -168,6 +176,26 @@ impl DavServer {
             Some(status) => faults.reject_lists.insert(fragment.to_string(), status),
             None => faults.reject_lists.remove(fragment),
         };
+    }
+
+    /// A folder is listed `size` entries at a time, as 坚果云 does with 750.
+    pub fn page_listings(&self, size: usize) {
+        self.shared.faults.lock().unwrap().page_size = Some(size);
+    }
+
+    /// Every page of a listing after the first is answered with `status`.
+    pub fn reject_next_pages(&self, status: Option<u16>) {
+        self.shared.faults.lock().unwrap().reject_next_pages = status;
+    }
+
+    /// Listings in pages never come to an end.
+    pub fn endless_pages(&self) {
+        self.shared.faults.lock().unwrap().endless_pages = true;
+    }
+
+    /// Listings leave `path` out, though it can be read.
+    pub fn unlist(&self, path: &str) {
+        self.shared.faults.lock().unwrap().unlisted.insert(path.to_string());
     }
 
     /// Listings report `size` for `path` whatever the file really holds.
@@ -463,11 +491,20 @@ async fn serve(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()
                 return respond(&mut stream, status, &[], b"").await;
             }
             let depth = request.headers.get("depth").cloned().unwrap_or_else(|| "1".into());
-            let xml = propfind_xml(&shared, &request.path, &depth);
-            match xml {
-                Some(xml) => {
+            let start: usize = target.split_once("?mk=").and_then(|(_, mk)| mk.parse().ok()).unwrap_or(0);
+            let refused = shared.faults.lock().unwrap().reject_next_pages.filter(|_| start > 0);
+            if let Some(status) = refused {
+                shared.record("PROPFIND", &request.path, None, false, status);
+                return respond(&mut stream, status, &[], b"").await;
+            }
+            match propfind_xml(&shared, &request.path, &depth, start) {
+                Some((xml, next)) => {
                     shared.record("PROPFIND", &request.path, None, false, 207);
-                    respond(&mut stream, 207, &[("Content-Type", "application/xml".into())], xml.as_bytes()).await
+                    let mut headers = vec![("Content-Type", "application/xml".to_string())];
+                    if let Some(next) = next {
+                        headers.push(("Link", format!("<{}?mk={next}>; rel=\"next\"", encode_path(&request.path, true))));
+                    }
+                    respond(&mut stream, 207, &headers, xml.as_bytes()).await
                 }
                 None => {
                     shared.record("PROPFIND", &request.path, None, false, 404);
@@ -626,10 +663,16 @@ async fn serve(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()
     }
 }
 
-fn propfind_xml(shared: &Shared, path: &str, depth: &str) -> Option<String> {
+/// The reply, holding the folder's entries from `start` on, and where the next
+/// page starts.
+fn propfind_xml(shared: &Shared, path: &str, depth: &str, start: usize) -> Option<(String, Option<usize>)> {
     let files = shared.files.lock().unwrap();
     let dirs = shared.dirs.lock().unwrap();
-    let understate = shared.faults.lock().unwrap().understate.clone();
+    let (understate, unlisted, page_size, endless) = {
+        let faults = shared.faults.lock().unwrap();
+        (faults.understate.clone(), faults.unlisted.clone(), faults.page_size, faults.endless_pages)
+    };
+    let mut next = None;
     let file_xml = |path: &str, f: &StoredFile| {
         let size = understate.get(path).copied().unwrap_or(f.bytes.len() as u64);
         format!(
@@ -655,26 +698,25 @@ fn propfind_xml(shared: &Shared, path: &str, depth: &str) -> Option<String> {
         xml.push_str(&dir_xml(path));
         if depth != "0" {
             let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
-            for (child, file) in files.iter() {
-                if let Some(name) = child.strip_prefix(&prefix) {
-                    if !name.contains('/') {
-                        xml.push_str(&file_xml(child, file));
-                    }
-                }
-            }
-            for dir in dirs.iter() {
-                if let Some(name) = dir.strip_prefix(&prefix) {
-                    if !name.is_empty() && !name.contains('/') {
-                        xml.push_str(&dir_xml(dir));
-                    }
-                }
-            }
+            let inside = |child: &str| child.strip_prefix(&prefix).is_some_and(|name| !name.is_empty() && !name.contains('/'));
+            let mut entries: Vec<String> = files
+                .iter()
+                .filter(|(child, _)| inside(child) && !unlisted.contains(*child))
+                .map(|(child, file)| file_xml(child, file))
+                .collect();
+            entries.extend(dirs.iter().filter(|dir| inside(dir)).map(|dir| dir_xml(dir)));
+            let size = page_size.unwrap_or(usize::MAX);
+            next = match endless {
+                true => Some(1),
+                false => start.checked_add(size).filter(|end| *end < entries.len()),
+            };
+            xml.extend(entries.into_iter().skip(start).take(size));
         }
     } else {
         return None;
     }
     xml.push_str("</d:multistatus>");
-    Some(xml)
+    Some((xml, next))
 }
 
 impl DavServer {

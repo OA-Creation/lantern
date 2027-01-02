@@ -338,3 +338,15 @@ fn plain_http_needs_the_users_word() {
     let drive = made(true).unwrap();
     assert!(!format!("{drive:?}").contains(PASSWORD));
 }
+
+#[tokio::test]
+async fn a_long_folder_is_listed_whole() {
+    let server = DavServer::start().await;
+    server.page_listings(2);
+    for name in ["a.epub", "b.epub", "c.epub", "sub/d.epub", "e.epub"] {
+        server.put_file(&format!("long/{name}"), b"book");
+    }
+    let listed = drive(&server.url(), PASSWORD).list("long").await.unwrap();
+    let names: Vec<_> = listed.iter().map(|entry| entry.file.name.as_str()).collect();
+    assert_eq!(names, ["a.epub", "b.epub", "c.epub", "e.epub", "sub"]);
+}

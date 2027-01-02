@@ -1019,6 +1019,19 @@ impl<S: RemoteStore> Transfer<S> {
             }
         }
 
+        // The caller deletes local copies over this: ask for each by name
+        // first, in case the drive left it out of the listing.
+        let mut gone = Vec::new();
+        for rel in std::mem::take(&mut report.removed_on_drive) {
+            match self.store.stat(&rel).await {
+                Ok(None) => gone.push(rel),
+                Ok(Some(_)) => log::warn!("[sync/remote] {rel} is on the drive but was not listed"),
+                Err(error) if error.stops_the_pass() => return Err(error),
+                Err(error) => log::warn!("[sync/remote] could not check {rel} ({}), left alone", error.code()),
+            }
+        }
+        report.removed_on_drive = gone;
+
         // Saved before anything runs, in case the app is closed meanwhile.
         let in_doubt = self.state.state.in_doubt
             || plan.iter().any(|item| self.reads_as_sent(&item.rel, &item.class, item.local));
