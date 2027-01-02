@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rusqlite::{params, OptionalExtension};
@@ -26,7 +27,9 @@ use tauri::{AppHandle, Runtime, State};
 
 use crate::ai::grounding::chunk::estimate_tokens;
 use crate::ai::grounding::extract::{block_stream_starts, BlockText, SectionText};
-use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
+use crate::ai::grounding::source::{
+    extract_source_text, resolve_readable_source, BookSource, ResolvedSource,
+};
 use crate::commands::ai::learner::{cefr_rank, LearnerSettings, CEFR_LEVELS};
 use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss_select::{visible_for, VisiblePregloss};
@@ -576,6 +579,85 @@ pub fn chunks_in_window(
         .collect()
 }
 
+/// One window of one section, in one version of a book's text.
+#[derive(Hash, PartialEq, Eq)]
+struct CutKey {
+    database: usize,
+    book_id: String,
+    source_sha256: String,
+    source_path: PathBuf,
+    section_index: i64,
+    window: (Option<i64>, Option<i64>),
+}
+
+/// The chunk hashes each window was last cut into; empty for a section that
+/// is not in this job's language.
+fn cuts() -> std::sync::MutexGuard<'static, HashMap<CutKey, Vec<String>>> {
+    static CUTS: OnceLock<Mutex<HashMap<CutKey, Vec<String>>>> = OnceLock::new();
+    CUTS.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// The window's chunks, or `None` when there is nothing to ask for: the
+/// section does not exist, or an earlier cut of this same text is answered in
+/// full. The latter skips `extract`, which parses the whole book, so feedback
+/// that only changes which notes show stays cheap.
+fn chunks_to_fill(
+    db: &Db,
+    book_id: &str,
+    source: &ResolvedSource,
+    section_index: i64,
+    window: (Option<i64>, Option<i64>),
+    extract: impl FnOnce() -> AppResult<Vec<SectionText>>,
+) -> AppResult<Option<Vec<PreglossChunk>>> {
+    let key = source
+        .sha256
+        .as_ref()
+        .filter(|sha256| !sha256.is_empty())
+        .map(|sha256| CutKey {
+            database: Arc::as_ptr(&db.conn) as usize,
+            book_id: book_id.to_string(),
+            source_sha256: sha256.clone(),
+            source_path: source.path.clone(),
+            section_index,
+            window,
+        });
+    let recorded = key.as_ref().and_then(|key| cuts().get(key).cloned());
+    if let Some(hashes) = recorded {
+        if count_hashes(db, book_id, section_index, &hashes)?.0 == 0 {
+            return Ok(None);
+        }
+    }
+    let sections = extract()?;
+    let Some(section) = sections
+        .iter()
+        .find(|section| section.section_index == section_index)
+    else {
+        return Ok(None);
+    };
+    let chunks = chunks_in_window(
+        chunk_section(&section.blocks, CHUNK_TOKEN_BUDGET),
+        window.0,
+        window.1,
+    );
+    if let Some(key) = key {
+        let hashes = if mostly_latin(&chunks) {
+            chunks.iter().map(|chunk| chunk.hash.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let mut cuts = cuts();
+        // Only the book being read, in its current text, is worth keeping.
+        cuts.retain(|old, _| {
+            old.database != key.database
+                || (old.book_id == key.book_id && old.source_sha256 == key.source_sha256)
+        });
+        cuts.insert(key, hashes);
+    }
+    Ok(Some(chunks))
+}
+
 /// Generates and caches whatever pregloss candidates one section of a book is
 /// missing, then returns what to draw there (what `pregloss_visible` would
 /// return next), so the reader does not read the section again after asking
@@ -604,18 +686,17 @@ pub async fn pregloss_section<R: Runtime>(
         BookSource::Ready(source) => source,
         _ => return visible_for(&db, &book_id, section_index),
     };
-    let sections: Vec<SectionText> = extract_source_text(&db, &book_id, &source)?;
-    let Some(section) = sections
-        .iter()
-        .find(|section| section.section_index == section_index)
+    let Some(chunks) = chunks_to_fill(
+        &db,
+        &book_id,
+        &source,
+        section_index,
+        (from_char, to_char),
+        || extract_source_text(&db, &book_id, &source),
+    )?
     else {
         return visible_for(&db, &book_id, section_index);
     };
-    let chunks = chunks_in_window(
-        chunk_section(&section.blocks, CHUNK_TOKEN_BUDGET),
-        from_char,
-        to_char,
-    );
     if count_answers(&db, &book_id, section_index, &chunks)?.0 > 0 {
         crate::sync::ai_notes::lookup::look_first(&app, &db, &book_id).await;
     }
@@ -766,12 +847,22 @@ pub(crate) fn count_answers(
     if !mostly_latin(chunks) {
         return Ok((0, 0));
     }
+    let hashes: Vec<String> = chunks.iter().map(|chunk| chunk.hash.clone()).collect();
+    count_hashes(db, book_id, section_index, &hashes)
+}
+
+fn count_hashes(
+    db: &Db,
+    book_id: &str,
+    section_index: i64,
+    hashes: &[String],
+) -> AppResult<(i64, i64)> {
     let learner = LearnerSettings::load(db);
     let variant = cache_variant(&learner);
     let conn = db.reader();
     let (mut missing, mut answered) = (0, 0);
-    for chunk in chunks {
-        let hash = variant_hash(&chunk.hash, variant.as_deref());
+    for hash in hashes {
+        let hash = variant_hash(hash, variant.as_deref());
         if cached(&conn, book_id, section_index, &hash)?.is_some() {
             answered += 1;
         } else {
@@ -1030,6 +1121,116 @@ mod tests {
             "e2e: seeded {} and {} with pregloss and sentence translations on",
             epub.id, text.id
         );
+    }
+
+    const ANSWER: &str = r#"{"items":[{"quote":"gaunt","lemma":"gaunt","kind":"new_word","level":"C1","key":true,"gloss":"憔悴的"}]}"#;
+
+    fn source(dir: &TempDir, sha256: Option<&str>) -> ResolvedSource {
+        ResolvedSource {
+            path: dir.path().join("test.epub"),
+            format: "epub".into(),
+            render_format: "epub".into(),
+            sha256: sha256.map(str::to_string),
+        }
+    }
+
+    /// One `pregloss_section` call with a fake model. Returns whether the book
+    /// was parsed.
+    fn open(
+        db: &Db,
+        source: &ResolvedSource,
+        text: &str,
+        window: (Option<i64>, Option<i64>),
+        answer: Option<&str>,
+    ) -> bool {
+        let parsed = Cell::new(false);
+        let chunks = chunks_to_fill(db, "book1", source, 0, window, || {
+            parsed.set(true);
+            Ok(vec![SectionText {
+                section_index: 0,
+                section_href: None,
+                section_title: None,
+                blocks: vec![block(text, 0)],
+            }])
+        })
+        .unwrap();
+        if let Some(chunks) = chunks.filter(|chunks| mostly_latin(chunks)) {
+            futures::executor::block_on(ensure_chunks(db, "book1", 0, &chunks, |_| {
+                let answer = answer.map(str::to_string);
+                async move { answer.ok_or_else(|| AppError::Other("offline".to_string())) }
+            }))
+            .unwrap();
+        }
+        parsed.get()
+    }
+
+    const WHOLE: (Option<i64>, Option<i64>) = (None, None);
+
+    #[test]
+    fn a_filled_section_is_not_parsed_again_and_still_follows_feedback() {
+        let (dir, db) = setup();
+        set(&db, &[("cefr_level", "B1")]);
+        let book = source(&dir, Some("a"));
+        assert!(open(&db, &book, PASSAGE, WHOLE, Some(ANSWER)));
+        assert_eq!(visible_for(&db, "book1", 0).unwrap().len(), 1);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, list_status, created_at, updated_at)
+                 VALUES ('v1', 'book1', 'gaunt', 'thin', 'mastered', 'confirmed', 1, 1)",
+                [],
+            )
+            .unwrap();
+        assert!(!open(&db, &book, PASSAGE, WHOLE, None));
+        assert!(visible_for(&db, "book1", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_answer_parses_again() {
+        let (dir, db) = setup();
+        let book = source(&dir, Some("a"));
+        assert!(open(&db, &book, PASSAGE, WHOLE, None));
+        assert!(open(&db, &book, PASSAGE, WHOLE, Some(ANSWER)));
+        assert!(!open(&db, &book, PASSAGE, WHOLE, None));
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM pregloss_cache", [])
+            .unwrap();
+        assert!(open(&db, &book, PASSAGE, WHOLE, Some(ANSWER)));
+    }
+
+    #[test]
+    fn another_variant_source_or_window_parses_for_itself() {
+        let (dir, db) = setup();
+        let book = source(&dir, Some("a"));
+        let window = (Some(0), Some(10));
+        assert!(open(&db, &book, PASSAGE, WHOLE, Some(ANSWER)));
+        assert!(open(&db, &book, PASSAGE, window, Some(ANSWER)));
+        assert!(!open(&db, &book, PASSAGE, window, None));
+        assert!(!open(&db, &book, PASSAGE, WHOLE, None));
+
+        set(&db, &[("cefr_level", "A1")]);
+        assert!(open(&db, &book, PASSAGE, WHOLE, Some(ANSWER)));
+        assert!(!open(&db, &book, PASSAGE, WHOLE, None));
+
+        let replaced = source(&dir, Some("b"));
+        assert!(open(&db, &replaced, PASSAGE, WHOLE, Some(ANSWER)));
+        assert!(!open(&db, &replaced, PASSAGE, WHOLE, None));
+        // The older text's record went when the new one came.
+        assert!(open(&db, &book, PASSAGE, WHOLE, None));
+    }
+
+    #[test]
+    fn a_book_without_a_hash_always_parses_and_a_chinese_one_once() {
+        let (dir, db) = setup();
+        let unhashed = source(&dir, None);
+        assert!(open(&db, &unhashed, PASSAGE, WHOLE, Some(ANSWER)));
+        assert!(open(&db, &unhashed, PASSAGE, WHOLE, None));
+        let chinese = source(&dir, Some("zh"));
+        assert!(open(&db, &chinese, "他慢慢地走向门口。", WHOLE, None));
+        assert!(!open(&db, &chinese, "他慢慢地走向门口。", WHOLE, None));
     }
 
     #[test]
