@@ -31,9 +31,11 @@ mod rows;
 pub(crate) use apply::dump_state;
 pub(in crate::sync) use apply::ParkedSnapshotEdit;
 pub use compact::{
-    compact_own_log, make_room_for_append, should_compact, upload_pause, UploadPause,
+    compact_own_log, make_room_for_append, should_compact, upload_pause, SnapshotRead, UploadPause,
     MAX_APPEND_BATCH_BYTES, MAX_APPEND_BATCH_EVENTS,
 };
+#[cfg(test)]
+pub(in crate::sync) use compact::MIN_LOG_BYTE_TARGET;
 pub use publish::publish_requested_snapshot;
 pub use rows::*;
 
