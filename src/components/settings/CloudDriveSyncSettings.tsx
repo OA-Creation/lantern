@@ -100,6 +100,8 @@ export default function CloudDriveSyncSettings({ switchRow = false }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [pendingRemoval, setPendingRemoval] = useState<PeerInfo | null>(null);
+  /** The device whose removal just stopped because its data could not be read. */
+  const [notReadPeer, setNotReadPeer] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   /** The switch is on but this device has not signed in yet. */
   const [formOpen, setFormOpen] = useState(false);
@@ -183,12 +185,23 @@ export default function CloudDriveSyncSettings({ switchRow = false }: Props) {
     return run(() => invoke("remote_sync_disable"));
   };
 
+  const peerUnreadable = (id: string) => id === notReadPeer || unreadablePeers(view?.status ?? null).has(id);
+
   const removePeer = () => {
     const peer = pendingRemoval;
     setPendingRemoval(null);
     if (!peer) return;
-    const deleteUnreadable = unreadablePeers(view?.status ?? null).has(peer.device_uuid);
-    return run(() => invoke("sync_remove_peer", { deviceUuid: peer.device_uuid, deleteUnreadable }));
+    const deleteUnreadable = peerUnreadable(peer.device_uuid);
+    setNotReadPeer(null);
+    return run(async () => {
+      try {
+        await invoke("sync_remove_peer", { deviceUuid: peer.device_uuid, deleteUnreadable });
+      } catch (err) {
+        // Asked again, the confirmation says its data never got here.
+        if (String(err).includes("REMOTE_PEER_NOT_READ")) setNotReadPeer(peer.device_uuid);
+        throw err;
+      }
+    });
   };
 
   const errorNotice = error && (
@@ -488,13 +501,16 @@ export default function CloudDriveSyncSettings({ switchRow = false }: Props) {
                       key={peer.device_uuid}
                       title={t("settings.cloudSync.removeDeviceTitle", { name: peer.name })}
                       hint={t(
-                        unreadablePeerIds.has(peer.device_uuid)
+                        peerUnreadable(peer.device_uuid)
                           ? "settings.cloudSync.removeDeviceUnreadableHint"
                           : "settings.cloudSync.removeDeviceHint",
                       )}
                       control={
                         <div className="flex shrink-0 gap-2">
-                          <Button variant="ghost" size="sm" onClick={() => setPendingRemoval(null)}>
+                          <Button variant="ghost" size="sm" onClick={() => {
+                            setPendingRemoval(null);
+                            setNotReadPeer(null);
+                          }}>
                             {t("settings.cloudSync.cancel")}
                           </Button>
                           <Button variant="primary" size="sm" disabled={busy} onClick={removePeer}>

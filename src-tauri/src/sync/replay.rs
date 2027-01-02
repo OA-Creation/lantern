@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tauri::Emitter;
 
@@ -612,6 +612,78 @@ impl ReplayEngine {
         })
     }
 
+    /// Whether every line of a peer's log may be applied: in id order, from
+    /// that peer, and valid. One that may not keeps the whole log out.
+    fn log_is_valid(&self, items: &[LogItem], peer: &str) -> bool {
+        let mut previous_id: Option<&str> = None;
+        items.iter().all(|item| {
+            let ordered = previous_id.is_none_or(|previous| previous < item.id());
+            previous_id = Some(item.id());
+            ordered
+                && match item {
+                    LogItem::Event(event) => {
+                        super::validation::validate_event_mode(event, peer, self.repair).is_ok()
+                    }
+                    LogItem::Skipped {
+                        id, device: from, ..
+                    } => from == peer && id.parse::<ulid::Ulid>().is_ok(),
+                }
+        })
+    }
+
+    /// Whether everything in `peer`'s snapshot and log, as they are in the
+    /// folder now, has been applied here. Asked before the last copies are
+    /// deleted ("remove device"), so a `tick` that returned Ok is not enough:
+    /// it passes over a peer it cannot read. True only when the peer's
+    /// watermarks cover both files, neither holds anything this build leaves
+    /// out or refuses, and no re-read is due. An edit waiting for its target
+    /// (`_deferred_updates`, `_parked_notes`) is stored here and counts.
+    pub fn peer_fully_read(&self, db: &Db, peer: &str) -> AppResult<bool> {
+        let logs = self.shared_dir.join("logs");
+        let (snapshot_id, event_id, reread): (Option<String>, Option<String>, bool) = db
+            .reader()
+            .query_row(
+                "SELECT last_snapshot_id, last_event_id, reread_pending IS NOT NULL
+                 FROM _replay_state WHERE peer_device = ?1",
+                params![peer],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+
+        let snap_path = logs.join(format!("{peer}.snapshot.json"));
+        if crate::icloud::exists_or_placeholder(&snap_path) {
+            let Ok(snap) = Snapshot::read_from(&snap_path) else {
+                return Ok(false);
+            };
+            let covered = snap.device == peer && snapshot_id.is_some_and(|id| id >= snap.id);
+            let whole = matches!(
+                snap.for_reader(self.reader.snapshot),
+                snapshot::ReaderView::Apply { skipped: false, .. }
+            );
+            if reread || !covered || !whole {
+                return Ok(false);
+            }
+        }
+
+        let log_path = logs.join(format!("{peer}.jsonl"));
+        if crate::icloud::exists_or_placeholder(&log_path) {
+            let Ok((log, complete)) = log::read_whole_peer_log(&log_path, self.reader.event) else {
+                return Ok(false);
+            };
+            let whole = complete
+                && self.log_is_valid(&log.items, peer)
+                && log.items.iter().all(|item| {
+                    matches!(item, LogItem::Event(_))
+                        && event_id.as_deref().is_some_and(|read| item.id() <= read)
+                });
+            if (reread && !log.items.is_empty()) || !whole {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Snapshot apply + log-tail merge.
     ///
     /// Three phases — the conn lock is acquired and released per
@@ -775,26 +847,7 @@ impl ReplayEngine {
                 );
             }
             let events = peer_log.items;
-            let mut previous_id: Option<&str> = None;
-            let valid = events.iter().all(|item| {
-                let ordered = previous_id.is_none_or(|previous| previous < item.id());
-                previous_id = Some(item.id());
-                ordered
-                    && match item {
-                        LogItem::Event(event) => {
-                            let result = if self.repair {
-                                super::validation::validate_event_mode(event, device, true)
-                            } else {
-                                super::validation::validate_event(event, device)
-                            };
-                            result.is_ok()
-                        }
-                        LogItem::Skipped {
-                            id, device: from, ..
-                        } => from == device && id.parse::<ulid::Ulid>().is_ok(),
-                    }
-            });
-            if !valid {
+            if !self.log_is_valid(&events, device) {
                 ::log::warn!("sync: rejecting invalid event log for peer {device}");
                 continue;
             }
@@ -3623,6 +3676,38 @@ mod tests {
             (Some(snap.id.clone()), Some(tail[0].id.clone()), None)
         );
         assert_eq!(watermarks(&env, "peer-A"), watermarks(&whole, "peer-A"));
+    }
+
+    #[test]
+    fn a_peer_is_fully_read_only_once_its_files_are_applied() {
+        let env = setup("self");
+        let read = |peer: &str| env.engine.peer_fully_read(&env.db, peer).unwrap();
+        assert!(read("peer-A"), "no files, nothing unread");
+
+        // An event that cannot be applied yet.
+        let events = [ev(900, "peer-A", import("b1")), ev(1_000, "peer-A", highlight_body("h1"))];
+        write_peer_log(&env.shared, "peer-A", &events);
+        assert!(!read("peer-A"), "before any tick");
+        break_highlight(&env, "h1");
+        env.engine.tick(&env.db).unwrap();
+        assert!(!read("peer-A"), "the event failed");
+        heal(&env, "broken_highlight");
+        env.engine.tick(&env.db).unwrap();
+        assert!(read("peer-A"));
+
+        // A later snapshot, then a re-read that is still due.
+        let snap = Snapshot::from_events("peer-A", &[ev(1_100, "peer-A", import("b1"))]).unwrap();
+        fs::write(env.shared.join("logs/peer-A.snapshot.json"), serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert!(!read("peer-A"), "the snapshot is not applied yet");
+        env.engine.tick(&env.db).unwrap();
+        assert!(read("peer-A"));
+        env.db
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE _replay_state SET reread_pending = 1", [])
+            .unwrap();
+        assert!(!read("peer-A"), "a re-read is due");
     }
 
     /// A tick cancelled before a snapshot's last chunk leaves the watermark

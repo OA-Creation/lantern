@@ -45,7 +45,8 @@ it. Mac and iPhone keep their iCloud screen unchanged.
   - `temp_tag` = device id: `webdav_config`;
   - every deleted book file goes through the deletion queue: `delete_book`
     returns the removed files and `queue_deleted_blobs` queues them;
-  - removing a device: `remove_peer_remote` → engine tick → `delete_peer`
+  - removing a device: `fetch_peer` → engine tick → `peer_fully_read` →
+    `delete_peer_remote` → `delete_peer`
     (`remote_sync::remove_peer`, reached from `sync_remove_peer`);
   - a file removed from the drive leaves this device only once no book uses
     it (`after_pass` + `blob_in_use`), then the record forgets it.

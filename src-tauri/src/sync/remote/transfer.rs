@@ -269,6 +269,10 @@ impl PassReport {
     }
 }
 
+/// Another device's files on the drive, each with the fingerprint that was
+/// brought down ([`Transfer::fetch_peer`]).
+pub type PeerVersions = Vec<(String, String)>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Action {
     Upload(Expect),
@@ -699,23 +703,15 @@ impl<S: RemoteStore> Transfer<S> {
         }
     }
 
-    /// "Remove device", the one way another device's files leave the drive
-    /// from here. Only the settings command calls it, never a pass. First
-    /// brings that device's current log, snapshot and manifest down (so its
-    /// events can reach this library and travel on in this device's
-    /// snapshot); if any of them cannot be read, nothing is deleted. Then
-    /// deletes them from the drive, each only if still unchanged: a device
-    /// that wrote meanwhile is still in use, and the removal stops with
-    /// [`RemoteError::Precondition`].
+    /// "Remove device", first half: bring that device's current log, snapshot
+    /// and manifest down and say which versions they are. Deletes nothing.
+    /// The caller then makes sure the library has read them and passes the
+    /// answer to [`Self::delete_peer_remote`] (`remote_sync::read_then_remove`).
     ///
-    /// A file over its read cap can never be read; with
-    /// `delete_unreadable` (the user confirmed after being told its content
-    /// cannot reach this library) it is deleted anyway. Without it the
-    /// removal stops with [`RemoteError::PeerNotRead`].
-    ///
-    /// The caller runs an engine tick between this and `peers::delete_peer`
-    /// (the local copies), so the content is in the library first.
-    pub async fn remove_peer_remote(&mut self, device: &Uuid, delete_unreadable: bool) -> RemoteResult<()> {
+    /// A file over its read cap can never be read: this stops with
+    /// [`RemoteError::PeerNotRead`] unless `delete_unreadable` (the user
+    /// confirmed after being told its content cannot reach this library).
+    pub async fn fetch_peer(&mut self, device: &Uuid, delete_unreadable: bool) -> RemoteResult<PeerVersions> {
         let rels = [
             format!("logs/{device}.jsonl"),
             format!("logs/{device}.snapshot.json"),
@@ -754,6 +750,15 @@ impl<S: RemoteStore> Transfer<S> {
             }
             read.push((rel.clone(), fingerprint));
         }
+        Ok(read)
+    }
+
+    /// "Remove device", second half, and the one way another device's files
+    /// leave the drive from here: only the settings command calls it, never a
+    /// pass. Deletes the files [`Self::fetch_peer`] named, each only if still
+    /// that version: a device that wrote meanwhile is still in use, and the
+    /// removal stops with [`RemoteError::Precondition`].
+    pub async fn delete_peer_remote(&mut self, read: PeerVersions) -> RemoteResult<()> {
         for (rel, fingerprint) in read {
             self.store.delete(&rel, Expect::Fingerprint(fingerprint)).await?;
             self.state.state.synced.remove(&rel);
