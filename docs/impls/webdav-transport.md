@@ -77,15 +77,26 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
   still in its folder (30 days at most), as the deleting device may be holding them. One
   gap: a phone that leaves books on the drive has only the cover to go by.
 - **"Remove device"** is the single exception to "another device's files are never deleted
-  from here": `remove_peer_remote(device)`, called only by that settings command, never by a
-  pass. It first brings that device's current log, snapshot and manifest down (refusing with
-  `PeerNotRead` if it cannot), then deletes each from the drive only if still unchanged
-  (a device that wrote meanwhile stops it with a precondition error). Not this device, nor
-  an id `also_owned` claims. Other devices see the files gone: they delete nothing and
-  report the device in `PassReport::peers_gone`. A file over its read cap can never be read;
-  the settings then tell the user its content cannot reach this library and, on
-  confirmation, call `remove_peer_remote(device, true)` to delete it anyway. A device still in use comes back when it
-  next uploads, as on iCloud.
+  from here". Only that settings command does it, never a pass, and nothing of the device is
+  deleted, on the drive or here, until the library has read it
+  (`remote_sync::read_then_remove`):
+  1. `fetch_peer(device)` brings its current log, snapshot and manifest down and returns their
+     fingerprints (refusing with `PeerNotRead` if it cannot). Not this device, nor an id
+     `also_owned` claims.
+  2. An engine tick, then `ReplayEngine::peer_fully_read`. A tick succeeds even when it passes
+     over a device, so the check compares the files with the device's `_replay_state`
+     watermarks, and counts an invalid, damaged, skipped or too-new line or section, and a
+     re-read still due, as not read. Not read: `PeerNotRead`, both copies stay.
+  3. `delete_peer_remote` deletes each file from the drive only if its fingerprint is still the
+     one from step 1 (a device that wrote meanwhile stops it with a precondition error).
+  4. `peers::delete_peer` deletes the local copies. A removal cut off in step 3 or 4 finishes
+     when asked again.
+
+  Data over its read cap, or that this version refuses, can never be read: the settings tell
+  the user its content never reached this library (for the latter, when removal is asked for
+  again after `PeerNotRead`) and, on confirmation, pass `delete_unreadable`, which deletes it
+  anyway. Other devices see the files gone: they delete nothing and report the device in
+  `PassReport::peers_gone`. A device still in use comes back when it next uploads, as on iCloud.
 - **A file that fails on its own** is recorded with its version and the pass goes on.
   Permanent failures (413, over `MAX_UPLOAD_BYTES` or a read cap) are not retried until the
   file changes and show as "cannot sync" (`PassReport::failed`); an unexpected refusal (other
@@ -182,9 +193,8 @@ shelf.
   local file; it is not queued and the drive keeps it.
 - `held_deletions` is shown as one line, "N files waiting to be deleted from the drive", with
   a confirm button that calls `confirm_deletions`.
-- "Remove device": `remove_peer_remote` first, then an engine tick (so the device's events
-  are in the library and travel on in this device's snapshot), then `peers::delete_peer` for
-  the local copies. `peers_gone` marks the device as removed in the UI on other devices.
+- "Remove device": `remote_sync::read_then_remove`, in the order given under the transfer rules
+  above. `peers_gone` marks the device as removed in the UI on other devices.
 - Package 12: imports are owned through `also_owned` (`remote_sync::imports_owned_by`), and an
   import on a cloud-drive device goes into its sync folder (`commands::transfer::shared_dir_for`).
   Signing out removes this device's import snapshots from the drive with its manifest: like

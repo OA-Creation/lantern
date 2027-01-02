@@ -356,6 +356,7 @@ fn validate_lookup_occurrence_mark_payload(payload: &LookupOccurrenceMarkPayload
     )
 }
 
+#[cfg(test)]
 pub fn validate_event(event: &Event, expected_device: &str) -> AppResult<()> {
     validate_event_mode(event, expected_device, super::SYNC_REPAIR_ENABLED)
 }

@@ -483,6 +483,24 @@ pub fn read_log_file_with_timeout(
     }
 }
 
+/// Read a peer log for `ReplayEngine::peer_fully_read`: what a tick would read
+/// of it, and whether that is all of it. A line that cannot be read or stops
+/// the read makes it incomplete; a last line cut off mid-write does not, as it
+/// was never a whole event.
+pub(super) fn read_whole_peer_log(path: &Path, reader: u32) -> AppResult<(PeerLog, bool)> {
+    let bytes = read_file_bounded_io(path, MAX_LOG_FILE_BYTES)?;
+    let log = parse_peer_log(&bytes, path, Some(MAX_LOG_EVENTS), reader)?;
+    let mut lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+    if let Some(tail) = lines.pop() {
+        if serde_json::from_slice::<serde::de::IgnoredAny>(tail).is_ok() {
+            lines.push(tail);
+        }
+    }
+    let written = lines.iter().filter(|line| !line.is_empty()).count();
+    let complete = log.stopped_at.is_none() && log.items.len() == written;
+    Ok((log, complete))
+}
+
 /// One line of a peer log, after the reader decided what to do with it
 /// (`compat::decide`).
 // Nearly every item is an `Event`; boxing it would cost an allocation per line

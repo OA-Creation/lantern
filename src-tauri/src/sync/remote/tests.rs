@@ -121,6 +121,12 @@ impl Device {
         fs::read(self.data.join(rel)).ok()
     }
 
+    /// Both halves of "remove device" on the drive, with nothing between.
+    async fn remove_from_drive(&mut self, device: &Uuid, delete_unreadable: bool) -> Result<(), RemoteError> {
+        let versions = self.transfer.fetch_peer(device, delete_unreadable).await?;
+        self.transfer.delete_peer_remote(versions).await
+    }
+
     pub(super) fn log_rel(&self) -> String {
         format!("logs/{}.jsonl", self.uuid)
     }
@@ -1078,7 +1084,7 @@ async fn removing_a_device_deletes_its_files_from_the_drive_after_reading_them()
     a.write(&a.log_rel(), b"1\n2\n");
     a.transfer.run_pass().await.unwrap();
     let a_uuid = Uuid::parse_str(A).unwrap();
-    b.transfer.remove_peer_remote(&a_uuid, false).await.unwrap();
+    b.remove_from_drive(&a_uuid, false).await.unwrap();
     assert_eq!(b.read(&a.log_rel()).unwrap(), b"1\n2\n", "read first");
     for rel in [a.log_rel(), format!("logs/{A}.snapshot.json"), format!("devices/{A}.json")] {
         assert!(server.file(&remote(&rel)).is_none(), "{rel}");
@@ -1094,7 +1100,7 @@ async fn removing_a_device_deletes_its_files_from_the_drive_after_reading_them()
     assert!(c.read(&a.log_rel()).is_some());
 
     // Never this device, nor another device's files through the queue.
-    assert!(b.transfer.remove_peer_remote(&Uuid::parse_str(B).unwrap(), false).await.is_err());
+    assert!(b.remove_from_drive(&Uuid::parse_str(B).unwrap(), false).await.is_err());
     assert!(b.transfer.queue_remote_delete(&c.log_rel()).is_err());
 
     // A device still in use comes back when it writes again.
@@ -1116,20 +1122,185 @@ async fn removing_a_device_stops_when_its_files_cannot_be_read() {
 
     // Over the read cap: cannot be read, so it stays.
     server.put_file(&remote(&a.log_rel()), &vec![b'x'; MAX_LOG_FILE_BYTES as usize + 1]);
-    let error = b.transfer.remove_peer_remote(&a_uuid, false).await.unwrap_err();
+    let error = b.remove_from_drive(&a_uuid, false).await.unwrap_err();
     assert!(matches!(error, RemoteError::PeerNotRead(_)), "{error:?}");
     assert!(server.file(&remote(&a.log_rel())).is_some());
 
     // Confirmed by the user, told its content cannot reach this library.
-    b.transfer.remove_peer_remote(&a_uuid, true).await.unwrap();
+    b.remove_from_drive(&a_uuid, true).await.unwrap();
     assert!(server.file(&remote(&a.log_rel())).is_none());
 
     // Offline: nothing deleted.
     server.put_file(&remote(&a.log_rel()), b"1\n");
     server.set_offline(true);
-    assert!(b.transfer.remove_peer_remote(&a_uuid, false).await.is_err());
+    assert!(b.remove_from_drive(&a_uuid, false).await.is_err());
     server.set_offline(false);
     assert!(server.file(&remote(&a.log_rel())).is_some());
+}
+
+/// A device that reads the drive for real: its engine, its library and the
+/// running transfer, for the whole of "remove device".
+struct Remover {
+    data: PathBuf,
+    db: Db,
+    engine: Arc<ReplayEngine>,
+    handle: runner::RemoteSyncHandle,
+    _dir: TempDir,
+}
+
+impl Remover {
+    fn new(server: &DavServer) -> Remover {
+        let Device { _dir, data, transfer, .. } = Device::new(server, B, true);
+        let log = Arc::new(EventLog::open(&data.join(format!("logs/{B}.jsonl")), B, false).unwrap());
+        let engine = Arc::new(ReplayEngine::new(data.clone(), B.to_string(), log));
+        let handle = runner::spawn(&tokio::runtime::Handle::current(), transfer, RunnerConfig::default(), None);
+        Remover { db: test_db(&data), data, engine, handle, _dir }
+    }
+
+    async fn remove(&self, delete_unreadable: bool) -> Result<(), String> {
+        crate::commands::remote_sync::read_then_remove(
+            &self.handle.clone_sender(),
+            self.engine.clone(),
+            self.db.clone(),
+            &self.data,
+            A,
+            B,
+            delete_unreadable,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Device A's files for the removal tests: a log importing `books`.
+fn log_of_a(books: &[&str]) -> Vec<u8> {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("a.jsonl");
+    let log = EventLog::open(&path, A, false).unwrap();
+    for (i, id) in books.iter().enumerate() {
+        log.append(import(id, &format!("books/{id}.epub")), 1_700_000_000_000 + i as i64).unwrap();
+    }
+    fs::read(&path).unwrap()
+}
+
+fn files_of_a() -> [String; 3] {
+    [format!("logs/{A}.jsonl"), format!("logs/{A}.snapshot.json"), format!("devices/{A}.json")]
+}
+
+/// A tick passes over what it cannot read and still succeeds. Neither copy
+/// of such a device may go, until it is read or the user says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_device_keeps_both_copies_until_its_changes_are_in_the_library() {
+    let good = String::from_utf8(log_of_a(&["one", "two"])).unwrap();
+    let (first, second) = good.trim_end().split_once('\n').unwrap();
+    let edit = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut event = serde_json::from_str(second).unwrap();
+        f(&mut event);
+        format!("{first}\n{event}\n")
+    };
+    let [log, snapshot, manifest] = files_of_a();
+    let unread = [
+        ("newer version", &log, edit(&|e| e["v"] = 9_999.into())),
+        ("may be left out", &log, edit(&|e| {
+            e["v"] = 9_999.into();
+            e["min_reader"] = 1.into();
+            e["type"] = "future.thing".into();
+        })),
+        ("fails validation", &log, edit(&|e| e["payload"]["id"] = "../x".into())),
+        ("another device's", &log, edit(&|e| e["device"] = B.into())),
+        ("damaged line", &log, format!("{first}\n{{\"id\":\n")),
+        ("damaged snapshot", &snapshot, "{}".to_string()),
+    ];
+    for (case, rel, content) in unread {
+        let server = DavServer::start().await;
+        server.put_file(&remote(&manifest), b"{}");
+        server.put_file(&remote(rel), content.as_bytes());
+        let b = Remover::new(&server);
+
+        let error = b.remove(false).await.unwrap_err();
+        assert!(error.contains("REMOTE_PEER_NOT_READ"), "{case}: {error}");
+        for rel in [rel, &manifest] {
+            assert!(server.file(&remote(rel)).is_some(), "{case}: {rel} on the drive");
+            assert!(b.data.join(rel).exists(), "{case}: {rel} here");
+        }
+
+        // The device writes it in a form this one reads: removal finishes.
+        if rel == &log {
+            server.put_file(&remote(rel), &log_of_a(&["one", "two"]));
+            b.remove(false).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(book_titles(&b.db), ["one", "two"], "{case}");
+        } else {
+            b.remove(true).await.unwrap();
+        }
+        for rel in files_of_a() {
+            assert!(server.file(&remote(&rel)).is_none() && !b.data.join(&rel).exists(), "{case}: {rel}");
+        }
+    }
+}
+
+/// What has nothing unread in it does not hold a removal up, and one cut off
+/// half-way finishes when asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_device_finishes_when_nothing_is_unread() {
+    let [log, snapshot, manifest] = files_of_a();
+    let mut torn = log_of_a(&["one"]);
+    torn.extend_from_slice(b"{\"id\":\"01");
+    let events: Vec<_> = String::from_utf8(log_of_a(&["one"]))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let folded = serde_json::to_vec(&crate::sync::snapshot::Snapshot::from_events(A, &events).unwrap()).unwrap();
+    type Case<'a> = (&'a str, Vec<(&'a String, Vec<u8>)>, &'a [&'a str]);
+    let cases: [Case; 4] = [
+        ("only a manifest", vec![], &[]),
+        ("empty log", vec![(&log, vec![])], &[]),
+        ("torn last line", vec![(&log, torn)], &["one"]),
+        // The log still holds the event its snapshot already has.
+        ("snapshot and log", vec![(&snapshot, folded), (&log, log_of_a(&["one"]))], &["one"]),
+    ];
+    for (case, files, books) in cases {
+        let server = DavServer::start().await;
+        server.put_file(&remote(&manifest), b"{}");
+        for (rel, bytes) in &files {
+            server.put_file(&remote(rel), bytes);
+        }
+        let b = Remover::new(&server);
+        b.remove(false).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(book_titles(&b.db), books, "{case}");
+        for rel in files_of_a() {
+            assert!(server.file(&remote(&rel)).is_none() && !b.data.join(&rel).exists(), "{case}: {rel}");
+        }
+
+        // As if the app had closed after the drive's copies went.
+        fs::write(b.data.join(&manifest), b"{}").unwrap();
+        fs::write(b.data.join(&log), log_of_a(&["three"])).unwrap();
+        b.remove(false).await.unwrap_or_else(|e| panic!("{case}, again: {e}"));
+        assert!(book_titles(&b.db).contains(&"three".to_string()), "{case}");
+        assert!(!b.data.join(&manifest).exists() && !b.data.join(&log).exists(), "{case}");
+    }
+}
+
+/// The device writes, or the connection goes, after its files were read:
+/// nothing of the newer version is deleted.
+#[tokio::test]
+async fn removing_a_device_stops_when_it_writes_after_being_read() {
+    let server = DavServer::start().await;
+    let mut b = Device::new(&server, B, true);
+    let [log, ..] = files_of_a();
+    let a_uuid = Uuid::parse_str(A).unwrap();
+    server.put_file(&remote(&log), &log_of_a(&["one"]));
+    let versions = b.transfer.fetch_peer(&a_uuid, false).await.unwrap();
+
+    server.set_offline(true);
+    assert!(b.transfer.delete_peer_remote(versions.clone()).await.is_err());
+    server.set_offline(false);
+    assert!(server.file(&remote(&log)).is_some());
+
+    server.put_file(&remote(&log), &log_of_a(&["one", "two"]));
+    let error = b.transfer.delete_peer_remote(versions).await.unwrap_err();
+    assert!(matches!(error, RemoteError::Precondition(_)), "{error:?}");
+    assert!(server.file(&remote(&log)).is_some());
 }
 
 /// Review P1-1: a file the drive refuses (413 here) is recorded and skipped;
