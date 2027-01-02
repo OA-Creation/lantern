@@ -56,13 +56,22 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, Ordering},
-    mpsc, Arc, Condvar, Mutex,
+    mpsc, Arc, Condvar, Mutex, Weak,
 };
 
-/// Channel-message shape for the `cover-writer` background thread:
-/// `(destination_path, jpeg_bytes)`. Named so clippy's
-/// `type_complexity` lint isn't tripped by the inline tuple.
-type CoverTx = mpsc::Sender<(PathBuf, Vec<u8>)>;
+/// The live end of the `cover-writer` queue. It carries book ids, never cover
+/// bytes: the thread loads each cover when its turn comes, so a long queue
+/// costs no memory. Dropping it stops the thread, queued ids included.
+struct CoverQueue {
+    tx: mpsc::Sender<String>,
+    _open: Arc<()>,
+}
+
+/// The `cover-writer` thread's end of the queue.
+pub(crate) struct CoverJobs {
+    rx: mpsc::Receiver<String>,
+    open: Weak<()>,
+}
 
 use fs2::FileExt;
 use rusqlite::{params, Transaction, TransactionBehavior};
@@ -171,15 +180,15 @@ pub struct SyncWriter {
     /// UI never blocks on `bird` / `NSFileCoordinator`. Tests flip it
     /// on so they can assert post-commit log state without polling.
     flush_inline_for_tests: AtomicBool,
-    /// Channel sender for the `cover-writer` background thread. Set by
+    /// Queue of the `cover-writer` background thread. Set by
     /// `boot_sync_engine` when sync is enabled. Cover file writes go
     /// through this channel so iCloud I/O never blocks the import path.
-    cover_tx: Mutex<Option<CoverTx>>,
+    cover_queue: Mutex<Option<CoverQueue>>,
     /// Signal channel to the long-lived `sync-flush` worker. `Some` while
     /// sync is enabled. A unit send means "the outbox may be dirty —
     /// drain it." Replaces the old per-write `std::thread::spawn`: the
     /// worker coalesces a burst of signals into a single drain. Mirrors
-    /// `cover_tx`'s lifecycle (set on boot/enable, cleared on disable).
+    /// `cover_queue`'s lifecycle (set on boot/enable, cleared on disable).
     flush_tx: Mutex<Option<mpsc::Sender<()>>>,
     /// Called after the flush worker appended events to the log: the
     /// cloud-drive transfer uses it to send them up soon (`sync::remote`).
@@ -285,7 +294,7 @@ impl SyncWriter {
             progress_throttle: Mutex::new(HashMap::new()),
             logical_timestamp: AtomicI64::new(0),
             flush_inline_for_tests: AtomicBool::new(false),
-            cover_tx: Mutex::new(None),
+            cover_queue: Mutex::new(None),
             flush_tx: Mutex::new(None),
             on_published: PublishHook::default(),
             transition_gate: TransitionGate::default(),
@@ -427,28 +436,30 @@ impl SyncWriter {
         self.should_queue.store(queue, Ordering::SeqCst);
     }
 
-    pub fn set_cover_tx(&self, tx: Option<CoverTx>) {
-        *self.cover_tx.lock().expect("cover_tx mutex") = tx;
+    /// Open a fresh queue, replacing (and so stopping) any earlier one.
+    pub(crate) fn open_cover_queue(&self) -> CoverJobs {
+        let (tx, rx) = mpsc::channel();
+        let open = Arc::new(());
+        let jobs = CoverJobs {
+            rx,
+            open: Arc::downgrade(&open),
+        };
+        *self.cover_queue.lock().expect("cover_queue mutex") = Some(CoverQueue { tx, _open: open });
+        jobs
     }
 
-    pub fn spawn_cover_writer(&self) {
-        let (tx, rx) = mpsc::channel::<(PathBuf, Vec<u8>)>();
+    /// Stop the cover writer. Covers still queued are not written; the next
+    /// backfill finds them again.
+    pub fn close_cover_queue(&self) {
+        *self.cover_queue.lock().expect("cover_queue mutex") = None;
+    }
+
+    pub fn spawn_cover_writer(&self, db: Db) {
+        let jobs = self.open_cover_queue();
         std::thread::Builder::new()
             .name("cover-writer".into())
-            .spawn(move || {
-                for (path, bytes) in rx {
-                    // These land in the iCloud blob root, which on iOS is a
-                    // container the system holds against us at suspension
-                    // time — see `crate::lifecycle`. Park rather than start
-                    // a write the OS is about to freeze halfway through.
-                    let _permit = crate::lifecycle::gate().permit();
-                    if let Err(error) = super::covers::publish(&path, &bytes) {
-                        log::warn!("sync: cover publish failed: {error}");
-                    }
-                }
-            })
+            .spawn(move || run_cover_writer(jobs, db, crate::lifecycle::gate()))
             .ok();
-        self.set_cover_tx(Some(tx));
     }
 
     pub fn set_flush_tx(&self, tx: Option<mpsc::Sender<()>>) {
@@ -485,56 +496,56 @@ impl SyncWriter {
         self.set_flush_tx(Some(tx));
     }
 
-    pub fn queue_cover_write(&self, db: &crate::db::Db, book_id: &str, bytes: &[u8]) {
-        if !self.should_queue.load(Ordering::SeqCst) {
-            return;
-        }
-        let Ok(data_dir) = db.data_dir.lock() else {
-            return;
-        };
-        let path = data_dir.join(super::covers::relative_path(book_id, bytes));
-        if let Ok(guard) = self.cover_tx.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send((path, bytes.to_vec()));
-            }
+    /// Queue the book's current cover, already committed to the database, to be
+    /// written to the sync folder. Never blocks.
+    pub fn queue_cover_write(&self, book_id: &str) {
+        if self.should_queue.load(Ordering::SeqCst) {
+            self.send_cover_job(book_id);
         }
     }
 
+    /// `false` when no cover writer is running.
+    fn send_cover_job(&self, book_id: &str) -> bool {
+        self.cover_queue.lock().is_ok_and(|queue| {
+            queue
+                .as_ref()
+                .is_some_and(|queue| queue.tx.send(book_id.to_string()).is_ok())
+        })
+    }
+
+    fn cover_queue_open(&self) -> bool {
+        self.cover_queue.lock().is_ok_and(|queue| queue.is_some())
+    }
+
     /// Retry publishing current cover blobs after startup or enabling sync.
+    /// Compares one cover at a time and holds no lock while reading its file,
+    /// which may wait for an iCloud download.
     pub fn backfill_cover_files(&self, db: &crate::db::Db) {
-        let Ok(data_dir) = db.data_dir.lock() else {
-            return;
+        let ids: Vec<String> = {
+            let conn = db.reader();
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id FROM books WHERE cover_data IS NOT NULL AND LENGTH(cover_data) > 0",
+            ) else {
+                return;
+            };
+            let Ok(rows) = stmt.query_map([], |r| r.get(0)) else {
+                return;
+            };
+            rows.flatten().collect()
         };
-
-        let Ok(conn) = db.read_conn.lock() else {
-            return;
-        };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id, cover_path, cover_data FROM books WHERE cover_data IS NOT NULL AND LENGTH(cover_data) > 0",
-        ) else { return };
-        let rows: Vec<(String, Option<String>, Vec<u8>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect();
-        drop(stmt);
-        drop(conn);
-
-        let Ok(guard) = self.cover_tx.lock() else {
-            return;
-        };
-        let Some(tx) = guard.as_ref() else { return };
 
         let mut queued = 0usize;
-        for (id, stored_path, bytes) in rows {
-            let relative = stored_path.unwrap_or_else(|| format!("covers/{id}.img"));
-            if !super::covers::matches(&id, &relative, &bytes) {
-                continue;
+        for id in ids {
+            if !self.cover_queue_open() {
+                break;
             }
-            let path = data_dir.join(&relative);
+            let Some((path, bytes)) = current_cover(db, &id) else {
+                continue;
+            };
             if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
-                let _ = tx.send((path, bytes));
+                if !self.send_cover_job(&id) {
+                    break;
+                }
                 queued += 1;
             }
         }
@@ -1155,6 +1166,51 @@ fn run_flush_worker(
     log::info!("sync: flush worker stopped (channel closed)");
 }
 
+/// Where the book's cover belongs now, and its bytes. `None` when the book is
+/// gone, has no cover, or its path names other bytes.
+fn current_cover(db: &Db, id: &str) -> Option<(PathBuf, Vec<u8>)> {
+    let row = db.reader().query_row(
+        "SELECT cover_path, cover_data FROM books WHERE id = ?1 AND LENGTH(cover_data) > 0",
+        params![id],
+        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+    );
+    let (stored_path, bytes) = match row {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return None,
+        Err(error) => {
+            log::warn!("sync: cover of {id} could not be read: {error}");
+            return None;
+        }
+    };
+    let relative = stored_path.unwrap_or_else(|| format!("covers/{id}.img"));
+    if !super::covers::matches(id, &relative, &bytes) {
+        return None;
+    }
+    let path = db.data_dir.lock().ok()?.join(relative);
+    Some((path, bytes))
+}
+
+fn run_cover_writer(jobs: CoverJobs, db: Db, gate: &crate::lifecycle::SuspensionGate) {
+    for id in jobs.rx {
+        // These land in the iCloud blob root, which on iOS is a container the
+        // system holds against us at suspension time — see `crate::lifecycle`.
+        // Park rather than start a write the OS is about to freeze halfway
+        // through. The cover is read after parking, so it is the current one.
+        let _permit = gate.permit();
+        let Some((path, bytes)) = current_cover(&db, &id) else {
+            continue;
+        };
+        // Checked after `data_dir` was read: disabling sync closes the queue
+        // before it repoints the directory.
+        if jobs.open.strong_count() == 0 {
+            break;
+        }
+        if let Err(error) = super::covers::publish(&path, &bytes) {
+            log::warn!("sync: cover publish failed: {error}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,6 +1247,120 @@ mod tests {
     fn book_count(conn: &Connection) -> i64 {
         conn.query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0))
             .unwrap()
+    }
+
+    fn add_cover(db: &Db, id: &str, path: Option<&str>, bytes: &[u8]) {
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO books (id, title, author, file_path, cover_path, cover_data, created_at, updated_at)
+                 VALUES (?1, 't', 'a', 'books/' || ?1 || '.epub', ?2, ?3, 1, 1)",
+                params![id, path, bytes],
+            )
+            .unwrap();
+    }
+
+    /// Wait for the writer to finish what is queued, with the queue still open.
+    fn write_queued_covers(writer: &SyncWriter, jobs: CoverJobs, db: &Db) {
+        let CoverJobs { rx, open } = jobs;
+        let (tx, queued) = mpsc::channel();
+        rx.try_iter().for_each(|id| tx.send(id).unwrap());
+        drop(tx);
+        assert!(writer.cover_queue_open());
+        run_cover_writer(
+            CoverJobs { rx: queued, open },
+            db.clone(),
+            crate::lifecycle::gate(),
+        );
+    }
+
+    #[test]
+    fn a_cover_still_queued_when_its_book_is_deleted_is_not_written() {
+        let (dir, db) = setup_db();
+        let writer = SyncWriter::new("dev-A".into());
+        add_cover(&db, "gone", None, b"cover");
+        add_cover(&db, "kept", None, b"cover");
+        let jobs = writer.open_cover_queue();
+        writer.backfill_cover_files(&db);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM books WHERE id = 'gone'", [])
+            .unwrap();
+        write_queued_covers(&writer, jobs, &db);
+        assert!(!dir.path().join("covers/gone.img").exists());
+        assert!(dir.path().join("covers/kept.img").exists());
+    }
+
+    #[test]
+    fn a_cover_changed_while_queued_is_written_as_it_is_now() {
+        let (dir, db) = setup_db();
+        let writer = SyncWriter::new("dev-A".into());
+        writer.set_should_queue(true);
+        let old = crate::sync::covers::relative_path("b1", b"old");
+        let new = crate::sync::covers::relative_path("b1", b"new");
+        add_cover(&db, "b1", Some(&old), b"old");
+        let jobs = writer.open_cover_queue();
+        writer.queue_cover_write("b1");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE books SET cover_path = ?1, cover_data = ?2",
+                params![new, b"new"],
+            )
+            .unwrap();
+        write_queued_covers(&writer, jobs, &db);
+        assert!(!dir.path().join(old).exists());
+        assert_eq!(std::fs::read(dir.path().join(new)).unwrap(), b"new");
+    }
+
+    #[test]
+    fn cover_backfill_queues_only_valid_covers_whose_file_differs() {
+        let (dir, db) = setup_db();
+        let writer = SyncWriter::new("dev-A".into());
+        let jobs = writer.open_cover_queue();
+        writer.backfill_cover_files(&db);
+        assert_eq!(jobs.rx.try_iter().count(), 0, "empty library");
+
+        let other = crate::sync::covers::relative_path("mismatch", b"other bytes");
+        add_cover(&db, "same", None, b"cover");
+        add_cover(&db, "stale", None, b"cover");
+        add_cover(&db, "missing", None, b"cover");
+        add_cover(&db, "empty", None, b"");
+        add_cover(&db, "none", Some("none"), b"cover");
+        add_cover(&db, "mismatch", Some(&other), b"cover");
+        add_cover(&db, "unreadable", None, b"cover");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE books SET cover_data = 'text, not a blob' WHERE id = 'unreadable'",
+                [],
+            )
+            .unwrap();
+        let covers = dir.path().join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+        std::fs::write(covers.join("same.img"), b"cover").unwrap();
+        std::fs::write(covers.join("stale.img"), b"older").unwrap();
+
+        writer.backfill_cover_files(&db);
+        let mut queued: Vec<String> = jobs.rx.try_iter().collect();
+        queued.sort();
+        assert_eq!(queued, ["missing", "stale"]);
+    }
+
+    #[test]
+    fn closing_the_cover_queue_drops_what_is_still_queued() {
+        let (dir, db) = setup_db();
+        let writer = SyncWriter::new("dev-A".into());
+        add_cover(&db, "b1", None, b"cover");
+        let jobs = writer.open_cover_queue();
+        writer.backfill_cover_files(&db);
+        writer.close_cover_queue();
+        run_cover_writer(jobs, db, crate::lifecycle::gate());
+        assert!(!dir.path().join("covers/b1.img").exists());
     }
 
     /// The app and `lantern mcp` are two writers with one device id over one

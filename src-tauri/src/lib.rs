@@ -165,7 +165,7 @@ pub fn mcp_stdio_main() {
             sw.set_should_queue(true);
         }
         if shared_dir.is_some() {
-            sw.spawn_cover_writer();
+            sw.spawn_cover_writer(db.clone());
         }
         (db, Some(sw))
     } else {
@@ -285,7 +285,7 @@ fn boot_sync_engine(
         *engine_guard = Some(Arc::clone(&engine));
         *watcher_guard = Some(watcher);
         sync_writer.set_log(Some(Arc::clone(&log)));
-        sync_writer.spawn_cover_writer();
+        sync_writer.spawn_cover_writer(db.clone());
         sync_writer.spawn_flush_worker(db.clone(), log);
     }
 
