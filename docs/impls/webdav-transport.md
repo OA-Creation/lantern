@@ -48,7 +48,8 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
     against a hash of the bytes last sent) and came with no new snapshot is compared the same
     way, so a reset local folder cannot replace the history on the drive. An empty own log
     (just compacted) is not sent but recorded as in step: the snapshot sent before it holds
-    what the drive's log says. A take-over is in the record until a pass has done it. An own file missing
+    what the drive's log says. A take-over is in the record per file, until
+    that file went up. An own file missing
     here is restored from the drive, never over one the engine wrote meanwhile (a hard link
     where the system allows one; Android forbids them to apps, so there it checks, then
     renames: `transfer::place_new`).

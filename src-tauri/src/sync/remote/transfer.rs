@@ -433,10 +433,21 @@ impl<S: RemoteStore> Transfer<S> {
     /// ones (written by itself or relayed from iCloud). Recorded, so that it
     /// still holds if the app closes before a pass has finished.
     pub fn take_over_on_first_pass(&mut self) {
-        self.state.state.take_over = true;
-        if let Err(e) = self.state.save() {
+        if let Err(e) = self.take_over_own_files() {
             log::warn!("[sync/remote] could not record the take-over: {e}");
         }
+    }
+
+    /// Stop own uploads until the user decides. An unfinished take-over ends
+    /// here too: it was about the copies there then, not about this one.
+    fn pause_own_uploads(&mut self, rel: &str) -> std::io::Result<()> {
+        log::warn!("[sync/remote] {rel} was changed on the drive by another install; own uploads paused");
+        self.own_conflict = Some(rel.to_string());
+        if !self.state.state.take_over.is_empty() {
+            self.state.state.take_over.clear();
+            self.state.save()?;
+        }
+        Ok(())
     }
 
     /// Relay mode: say who relays, with the ids of the devices that have a
@@ -665,7 +676,9 @@ impl<S: RemoteStore> Transfer<S> {
         self.own_conflict = None;
         // Without a record the next pass would only verify; a take-over
         // means overwrite.
-        self.state.state.take_over = true;
+        let id = self.config.device_uuid;
+        self.state.state.take_over =
+            [format!("logs/{id}.jsonl"), format!("logs/{id}.snapshot.json"), format!("devices/{id}.json")].into();
         self.state.save()
     }
 
@@ -891,7 +904,7 @@ impl<S: RemoteStore> Transfer<S> {
             let standby = role != RelayRole::Active;
             report.relay = Some(role);
             with_heartbeat = heartbeats;
-            if standby && !self.state.state.take_over {
+            if standby && self.state.state.take_over.is_empty() {
                 // The relay carries this device's files with everyone
                 // else's: they are in the iCloud folder it reads.
                 return Ok(report);
@@ -980,7 +993,7 @@ impl<S: RemoteStore> Transfer<S> {
             let action = match &class.owner {
                 Owner::Me => {
                     let claimed = !rel.contains(&self.config.device_uuid.hyphenated().to_string());
-                    self.decide_own(&class, claimed, local, remote_entry.as_ref(), synced)
+                    self.decide_own(&rel, &class, claimed, local, remote_entry.as_ref(), synced)
                 }
                 Owner::Peer(id) if relaying => {
                     homes.get(id).and_then(|home| decide_relayed(*home, local, remote_entry.as_ref(), synced))
@@ -1154,8 +1167,11 @@ impl<S: RemoteStore> Transfer<S> {
             report.own_conflict = Some(path.clone());
         }
         self.full_listing_due = false;
-        if self.state.state.take_over {
-            self.state.state.take_over = false;
+        // Each own file left the take-over when it went up; one that failed
+        // stays in it. One that is not here at all has nothing to put there.
+        let before = self.state.state.take_over.len();
+        self.state.state.take_over.retain(|rel| local_all.contains_key(rel) || unknown.contains(rel));
+        if self.state.state.take_over.len() != before {
             self.state.save()?;
         }
         Ok(report)
@@ -1166,6 +1182,7 @@ impl<S: RemoteStore> Transfer<S> {
     /// (an import snapshot), not one named after its own id.
     fn decide_own(
         &self,
+        rel: &str,
         class: &Classified,
         claimed: bool,
         local: Option<LocalStamp>,
@@ -1205,7 +1222,7 @@ impl<S: RemoteStore> Transfer<S> {
             }
             // Changed on the drive since our upload, or there with no record
             // of our writing it.
-            (Some(r), _) if self.state.state.take_over => Some(Action::Upload(Expect::Fingerprint(r.fingerprint()))),
+            (Some(r), _) if self.state.state.take_over.contains(rel) => Some(Action::Upload(Expect::Fingerprint(r.fingerprint()))),
             // A claimed file's derived id is (this device, source device):
             // no other install writes it, so a copy there this device has no
             // record of is its own from an earlier session (left by a
@@ -1308,7 +1325,7 @@ impl<S: RemoteStore> Transfer<S> {
                         self.state.save()?;
                     }
                     Err(RemoteError::Precondition(_)) if own_file => {
-                        self.own_conflict = Some(item.rel.clone());
+                        self.pause_own_uploads(rel)?;
                     }
                     // Changed on the drive since: whoever changed it wants it
                     // kept. Drop the request.
@@ -1333,11 +1350,10 @@ impl<S: RemoteStore> Transfer<S> {
                 if item.class.kind.is_book_blob() && !self.books_up.load(std::sync::atomic::Ordering::SeqCst) => {}
             Action::Upload(expect) => self.upload(&item, expect.clone(), true, report).await?,
             Action::VerifyOwn(fingerprint) => {
-                if self.remote_is_own_earlier_upload(&item).await? {
+                if self.remote_is_own_earlier_upload(&item, fingerprint).await? {
                     self.upload(&item, Expect::Fingerprint(fingerprint.clone()), false, report).await?;
                 } else {
-                    log::warn!("[sync/remote] {rel} was changed on the drive by another install; own uploads paused");
-                    self.own_conflict = Some(item.rel.clone());
+                    self.pause_own_uploads(rel)?;
                 }
             }
         }
@@ -1526,7 +1542,7 @@ impl<S: RemoteStore> Transfer<S> {
         let (Some(local), Some(remote), Some(synced)) = (local, remote, self.state.state.synced.get(rel)) else {
             return Ok(());
         };
-        if self.own_writes.knows(rel) || remote.fingerprint() != synced.remote {
+        if self.own_writes.knows(rel) || synced.local.size == 0 || remote.fingerprint() != synced.remote {
             return Ok(());
         }
         let sha256 = match &synced.sent_sha256 {
@@ -1552,7 +1568,8 @@ impl<S: RemoteStore> Transfer<S> {
     /// ([`OwnWrites`]). For a log that started over, the last is not enough:
     /// the own snapshot must also hold every event in it, as after a
     /// compaction or a reconnect. A local folder that was reset fails that.
-    async fn remote_is_own_earlier_upload(&self, item: &Planned) -> RemoteResult<bool> {
+    /// `fingerprint`: the version on the drive that would be replaced.
+    async fn remote_is_own_earlier_upload(&self, item: &Planned, fingerprint: &str) -> RemoteResult<bool> {
         let path = self.config.data_dir.join(&item.rel);
         let local = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -1570,8 +1587,7 @@ impl<S: RemoteStore> Transfer<S> {
             Err(error) => return Err(error),
         }
         let wrote = || {
-            let recorded = self.state.state.synced.get(&item.rel).map(|s| s.remote.clone());
-            (recorded.is_some() && recorded == item.remote.as_ref().map(RemoteEntry::fingerprint))
+            self.state.state.synced.get(&item.rel).is_some_and(|s| s.remote == fingerprint)
                 || self.own_writes.wrote(&item.rel, &sha256_hex(&sink.bytes))
         };
         Ok(match item.class.kind {
@@ -1645,6 +1661,7 @@ impl<S: RemoteStore> Transfer<S> {
                         let local = LocalStamp { size: 0, mtime_ns: stamp.mtime_ns };
                         let empty = Synced { remote, local, sent_sha256: Some(sha256_hex(&[])) };
                         if self.state.state.synced.get(rel) != Some(&empty) {
+                            self.state.state.take_over.remove(rel);
                             self.state.state.synced.insert(rel.to_string(), empty);
                             self.state.save()?;
                         }
@@ -1690,6 +1707,7 @@ impl<S: RemoteStore> Transfer<S> {
                 // The file may have changed while it was read; if so the
                 // stamp recorded here is already stale and the next pass
                 // uploads again.
+                self.state.state.take_over.remove(rel);
                 self.state.state.synced.insert(
                     rel.to_string(),
                     Synced { remote: entry.fingerprint(), local: recorded, sent_sha256 },
@@ -1709,18 +1727,16 @@ impl<S: RemoteStore> Transfer<S> {
                     .await?
                     .map(|entry| entry.fingerprint())
                     .unwrap_or_default();
-                let verify = Planned { action: Action::VerifyOwn(fingerprint.clone()), ..item.clone() };
-                if !fingerprint.is_empty() && self.remote_is_own_earlier_upload(&verify).await? {
+                if !fingerprint.is_empty() && self.remote_is_own_earlier_upload(item, &fingerprint).await? {
                     // Our own earlier upload after all; one more try.
                     Box::pin(self.upload(item, Expect::Fingerprint(fingerprint), false, report)).await
                 } else {
-                    log::warn!("[sync/remote] {rel} was changed on the drive by another install; own uploads paused");
-                    self.own_conflict = Some(item.rel.clone());
+                    self.pause_own_uploads(rel)?;
                     Ok(())
                 }
             }
             Err(RemoteError::Precondition(_)) if item.class.owner == Owner::Me => {
-                self.own_conflict = Some(item.rel.clone());
+                self.pause_own_uploads(rel)?;
                 Ok(())
             }
             // Someone else changed a shared file since the listing; the next

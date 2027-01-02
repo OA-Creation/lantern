@@ -223,3 +223,63 @@ async fn a_reset_folder_does_not_replace_noted_history() {
     assert!(pass(&mut a).await.own_conflict.is_some());
     assert_eq!(server.file(&remote(&a.log_rel())).unwrap(), log(&[2, 3]));
 }
+
+/// Another install writes between this pass's listing and its upload.
+#[tokio::test]
+async fn another_writer_during_the_pass_is_noticed() {
+    for (rel, bytes) in [(snapshot_rel(), snapshot(4, "theirs")), (format!("logs/{A}.jsonl"), log(&[1, 2]))] {
+        let server = DavServer::start().await;
+        let mut a = synced(&server).await;
+        if rel == snapshot_rel() {
+            a.write(&rel, &snapshot(3, "compacted"));
+        } else {
+            // Their events are older than this device's snapshot.
+            a.write(&snapshot_rel(), &snapshot(3, "compacted"));
+            a.write(&rel, b"");
+            pass(&mut a).await;
+            a.write(&rel, &log(&[5]));
+        }
+        server.write_before_next_put(&remote(&rel), &bytes);
+        assert_eq!(pass(&mut a).await.own_conflict.as_deref(), Some(rel.as_str()));
+        assert_eq!(server.file(&remote(&rel)).unwrap(), bytes, "not overwritten");
+    }
+}
+
+/// A take-over ends with each own file, not with the pass: books that keep
+/// failing do not leave it open for a later stranger.
+#[tokio::test]
+async fn a_take_over_ends_once_the_own_files_are_sent() {
+    let server = DavServer::start().await;
+    let mut a = Device::new(&server, A, true);
+    server.put_file(&remote(&a.log_rel()), &log(&[2]));
+    a.write(&snapshot_rel(), &snapshot(5, "switched"));
+    a.write(&a.log_rel(), &log(&[6]));
+    a.write("books/b_00000000.epub", b"book");
+    a.transfer.take_over_on_first_pass();
+    server.reject_puts("b_00000000", Some(507));
+    a.transfer.run_pass().await.unwrap_err();
+    assert_eq!(server.file(&remote(&a.log_rel())).unwrap(), log(&[6]));
+
+    server.put_file(&remote(&a.log_rel()), &log(&[2, 9]));
+    restart(&mut a, &server);
+    a.transfer.run_pass().await.unwrap_err();
+    assert_eq!(server.file(&remote(&a.log_rel())).unwrap(), log(&[2, 9]), "not overwritten");
+}
+
+/// A file the server would not take stays in the take-over.
+#[tokio::test]
+async fn a_take_over_waits_for_a_file_that_failed() {
+    let server = DavServer::start().await;
+    server.put_file(&remote(&snapshot_rel()), &snapshot(1, "relayed"));
+    server.put_file(&remote(&format!("logs/{A}.jsonl")), &log(&[2]));
+    let mut a = Device::new(&server, A, true);
+    a.write(&snapshot_rel(), &snapshot(5, "switched"));
+    a.write(&a.log_rel(), b"");
+    a.transfer.take_over_on_first_pass();
+    server.reject_puts("snapshot", Some(500));
+    assert_eq!(pass(&mut a).await.failed.len(), 1);
+    server.reject_puts("snapshot", None);
+    restart(&mut a, &server);
+    a.transfer.retry_failed().unwrap();
+    keeps_syncing(&mut a, &server).await;
+}
