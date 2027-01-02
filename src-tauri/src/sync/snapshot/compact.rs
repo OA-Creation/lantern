@@ -189,21 +189,24 @@ impl Snapshot {
         serde_json::from_slice(&bytes).map_err(|e| AppError::Other(format!("snapshot parse: {e}")))
     }
 
-    /// Like `read_from` but skips iCloud-evicted files and applies a
-    /// timeout. Returns `None` when the file is evicted or the read
-    /// exceeds `timeout`.
+    /// Like `read_from` but skips iCloud-evicted files, applies a timeout, and
+    /// reads no further than the header when `device`'s snapshot is the one
+    /// already `applied`. `SnapshotRead::Missing` when the file is evicted or
+    /// the read exceeds `timeout`.
     ///
     /// `on_stall` / `on_success` callbacks let the caller track stalled
     /// paths and skip them on subsequent ticks. `on_thread_done` runs
-    /// inside the spawned thread when `fs::read` completes — used for
+    /// inside the spawned thread when the read completes — used for
     /// in-flight tracking.
-    pub fn read_from_with_timeout(
+    pub fn read_unless_applied(
         path: &Path,
+        device: &str,
+        applied: Option<&str>,
         timeout: std::time::Duration,
         on_stall: impl FnOnce(&Path),
         on_success: impl FnOnce(&Path),
         on_thread_done: impl FnOnce() + Send + 'static,
-    ) -> AppResult<Option<Self>> {
+    ) -> AppResult<SnapshotRead> {
         use crate::icloud;
         if !path.exists() {
             if icloud::has_icloud_placeholder(path) {
@@ -213,23 +216,33 @@ impl Snapshot {
                 );
                 icloud::trigger_download_file(path);
             }
-            return Ok(None);
+            return Ok(SnapshotRead::Missing);
         }
         let path_buf = path.to_path_buf();
+        let applied = applied.map(|id| (device.to_string(), id.to_string()));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = read_snapshot_bytes(&path_buf);
+            let known = applied.is_some_and(|(device, id)| {
+                SnapshotHeader::read(&path_buf).is_some_and(|h| h.device == device && h.id == id)
+            });
+            // `None`: nothing in the file is new to this device.
+            let result = if known { Ok(None) } else { read_snapshot_bytes(&path_buf).map(Some) };
             on_thread_done();
             let _ = tx.send(result);
         });
         match rx.recv_timeout(timeout) {
             Ok(Ok(bytes)) => {
                 on_success(path);
+                let Some(bytes) = bytes else {
+                    return Ok(SnapshotRead::AlreadyApplied);
+                };
                 let snap: Self = serde_json::from_slice(&bytes)
                     .map_err(|e| AppError::Other(format!("snapshot parse: {e}")))?;
-                Ok(Some(snap))
+                Ok(SnapshotRead::Read(Box::new(snap)))
             }
-            Ok(Err(AppError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(Err(AppError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(SnapshotRead::Missing)
+            }
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 log::warn!(
@@ -238,9 +251,74 @@ impl Snapshot {
                     timeout.as_secs(),
                 );
                 on_stall(path);
-                Ok(None)
+                Ok(SnapshotRead::Missing)
             }
         }
+    }
+}
+
+/// What [`Snapshot::read_unless_applied`] found.
+pub enum SnapshotRead {
+    Read(Box<Snapshot>),
+    /// The snapshot this device applied before; only its header was read.
+    AlreadyApplied,
+    /// Not on this device yet, or the read timed out.
+    Missing,
+}
+
+/// The fields every writer puts before `state`, read without the rows.
+#[derive(Default)]
+struct SnapshotHeader {
+    device: String,
+    id: String,
+    generated_at: i64,
+}
+
+impl SnapshotHeader {
+    const MAX_BYTES: u64 = 4 * 1024;
+
+    /// `None` when the start of the file does not hold all three fields: the
+    /// caller then reads the whole file, as it would have without this.
+    fn read(path: &Path) -> Option<Self> {
+        let mut start = Vec::new();
+        fs::File::open(path).ok()?.take(Self::MAX_BYTES).read_to_end(&mut start).ok()?;
+        let mut found = Found::default();
+        // Stops at `state` or at the cut, so the result is always an error.
+        let _ = serde::Deserializer::deserialize_map(
+            &mut serde_json::Deserializer::from_slice(&start),
+            &mut found,
+        );
+        Some(Self { device: found.device?, id: found.id?, generated_at: found.generated_at? })
+    }
+}
+
+#[derive(Default)]
+struct Found {
+    device: Option<String>,
+    id: Option<String>,
+    generated_at: Option<i64>,
+}
+
+impl<'de> serde::de::Visitor<'de> for &mut Found {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a snapshot")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "device" => self.device = Some(map.next_value()?),
+                "id" => self.id = Some(map.next_value()?),
+                "generated_at" => self.generated_at = Some(map.next_value()?),
+                "state" => break,
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -358,7 +436,7 @@ pub fn should_compact(shared_dir: &Path, device: &str) -> bool {
     let Ok(meta) = fs::metadata(&log_path) else {
         return false;
     };
-    if meta.len() > COMPACT_LOG_BYTE_THRESHOLD {
+    if meta.len() > log_byte_target(&snap_path) {
         return true;
     }
 
@@ -378,6 +456,12 @@ pub fn should_compact(shared_dir: &Path, device: &str) -> bool {
     // `migration::run_migration`; if neither has run yet, compaction
     // staying out of the way is the right move (compacting an empty
     // pre-bootstrap state would just publish a snapshot of nothing).
+    // The header alone answers almost every time.
+    if SnapshotHeader::read(&snap_path)
+        .is_some_and(|h| crate::time::now_ms() - h.generated_at <= COMPACT_AGE_THRESHOLD_MS)
+    {
+        return false;
+    }
     if let Ok(snap) = Snapshot::read_from(&snap_path) {
         let now = crate::time::now_ms();
         if now - snap.generated_at > COMPACT_AGE_THRESHOLD_MS {
@@ -535,6 +619,8 @@ fn snapshot_path_beside(log: &EventLog) -> PathBuf {
 /// Largest batch the outbox flush hands to one append, in bytes. Half the
 /// byte threshold, so one batch on top of an empty log never trips it.
 pub const MAX_APPEND_BATCH_BYTES: u64 = COMPACT_LOG_BYTE_THRESHOLD / 2;
+/// A log under this is never folded for its size.
+pub(in crate::sync) const MIN_LOG_BYTE_TARGET: u64 = 256 * 1024;
 /// Largest batch the outbox flush hands to one append, in events.
 pub const MAX_APPEND_BATCH_EVENTS: usize = 1_000;
 
@@ -568,8 +654,12 @@ pub fn make_room_for_append(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e.into()),
     };
+    // A long queue sent batch by batch waits for its last, small batch
+    // instead of folding before every one.
+    let target = log_byte_target(&snapshot_path_beside(log_handle));
+    let byte_limit = if add_bytes < MIN_LOG_BYTE_TARGET / 4 { target } else { COMPACT_LOG_BYTE_THRESHOLD };
     if lines == 0
-        || (bytes + add_bytes <= COMPACT_LOG_BYTE_THRESHOLD
+        || (bytes + add_bytes <= byte_limit
             && lines + add_events <= COMPACT_LOG_EVENT_THRESHOLD)
     {
         log_handle.compaction_health().upload_paused = false;
@@ -600,6 +690,17 @@ pub fn make_room_for_append(
         );
     }
     Ok(room)
+}
+
+/// The size the own log is folded at. The cloud drive takes the whole log
+/// again for every change (each page turn while reading), so a small log is
+/// what keeps uploads small. The snapshot goes up once per fold instead: a
+/// log an eighth of its size keeps that under eight bytes per logged byte.
+/// Without a snapshot the log may grow to the full threshold.
+pub(in crate::sync) fn log_byte_target(snap_path: &Path) -> u64 {
+    fs::metadata(snap_path).map_or(COMPACT_LOG_BYTE_THRESHOLD, |snapshot| {
+        (snapshot.len() / 8).clamp(MIN_LOG_BYTE_TARGET, COMPACT_LOG_BYTE_THRESHOLD)
+    })
 }
 
 fn log_bytes(path: &Path) -> AppResult<u64> {

@@ -50,7 +50,7 @@ use super::events::{Event, EventBody};
 use super::log::{self, EventLog, LogItem};
 use super::merge;
 use super::peers;
-use super::snapshot::{self, Snapshot};
+use super::snapshot::{self, Snapshot, SnapshotRead};
 
 /// Process-wide lock so two callers don't run `tick` concurrently. The lock
 /// is purely for throughput hygiene — concurrent ticks are functionally safe
@@ -721,6 +721,7 @@ impl ReplayEngine {
         // Why each peer's snapshot could not be read this tick, `None` when it
         // was. Persisted below for the settings screen.
         let mut snapshot_problems: Vec<(String, Option<&'static str>)> = Vec::new();
+        let applied_ids = read_applied_snapshot_ids(db)?;
         for (device, files) in peers {
             let Some(snap_path) = &files.snap_path else {
                 continue;
@@ -736,14 +737,21 @@ impl ReplayEngine {
             }
             mark_in_flight(snap_path);
             let snap_path_owned = snap_path.to_path_buf();
-            match Snapshot::read_from_with_timeout(
+            // A peer to be read again from the start needs its rows once more.
+            let applied = applied_ids.get(device).filter(|_| !reread.contains(device));
+            match Snapshot::read_unless_applied(
                 snap_path,
+                device,
+                applied.map(String::as_str),
                 read_timeout,
                 mark_stalled,
                 clear_stalled,
                 move || clear_in_flight(&snap_path_owned),
             ) {
-                Ok(Some(s)) => {
+                Ok(SnapshotRead::AlreadyApplied) => {
+                    snapshot_problems.push((device.clone(), None));
+                }
+                Ok(SnapshotRead::Read(s)) => {
                     if s.device != *device {
                         clear_in_flight(snap_path);
                         ::log::warn!("sync: snapshot device mismatch for {}", snap_path.display());
@@ -770,7 +778,7 @@ impl ReplayEngine {
                         }
                     }
                 }
-                Ok(None) => {
+                Ok(SnapshotRead::Missing) => {
                     // Not downloaded yet, or the read timed out: wait for it.
                     held_back.insert(device.clone(), None);
                     snapshot_problems.push((device.clone(), Some(SNAPSHOT_WAITING)));
@@ -2058,6 +2066,16 @@ fn discover_peers(shared_dir: &Path) -> AppResult<BTreeMap<String, PeerFiles>> {
 // Watermark + outbox SQL.
 // ---------------------------------------------------------------------------
 
+/// The snapshot last applied from each peer.
+fn read_applied_snapshot_ids(db: &Db) -> AppResult<HashMap<String, String>> {
+    let conn = db.reader();
+    let mut stmt = conn.prepare_cached(
+        "SELECT peer_device, last_snapshot_id FROM _replay_state WHERE last_snapshot_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 fn read_last_event_id(conn: &Connection, peer: &str) -> AppResult<Option<String>> {
     let v: Option<Option<String>> = conn
         .query_row(
@@ -2994,6 +3012,47 @@ mod tests {
         let report = env.engine.tick(&env.db).unwrap();
         assert_eq!(report.snapshots_applied, 0);
         assert_eq!(report.events_applied, 0);
+    }
+
+    /// Each tick used to read and parse every peer's whole snapshot before
+    /// finding that it was applied long ago. Rows that cannot be parsed show
+    /// whether they were read.
+    #[test]
+    fn an_applied_snapshot_is_not_read_again_past_its_header() {
+        let env = setup("self");
+        let (snap, _) = write_compacted_peer(&env.shared, "peer-A");
+        let real = env.shared.join("logs/peer-A.snapshot.json");
+        snap.write_atomic(&real).unwrap();
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(snapshot_problem(&env, "peer-A"), None);
+        // A log that follows on would clear the problem looked for below.
+        fs::remove_file(env.shared.join("logs/peer-A.jsonl")).unwrap();
+
+        let whole = fs::read_to_string(&real).unwrap();
+        let header = &whole[..whole.find("\"state\"").unwrap()];
+        fs::write(&real, format!("{header}\"state\":broken")).unwrap();
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(snapshot_problem(&env, "peer-A"), None, "rows left unread");
+
+        // Marked to be read from the start: the rows are needed again.
+        env.conn()
+            .execute("UPDATE _replay_state SET reread_pending = 1 WHERE peer_device = 'peer-A'", [])
+            .unwrap();
+        env.engine.tick(&env.db).unwrap();
+        assert!(snapshot_problem(&env, "peer-A").is_some());
+
+        // A newer snapshot is read as before.
+        fs::write(&real, whole).unwrap();
+        env.engine.tick(&env.db).unwrap();
+        let newer = Snapshot::from_events(
+            "peer-A",
+            &[ev(1_000, "peer-A", import("b1")), ev(1_300, "peer-A", highlight_body("h2"))],
+        )
+        .unwrap();
+        assert!(newer.id > snap.id);
+        newer.write_atomic(&real).unwrap();
+        env.engine.tick(&env.db).unwrap();
+        assert!(highlight_ids(&env).contains(&"h2".to_string()));
     }
 
     /// A peer that compacted: its snapshot holds the book (and the events up
@@ -7027,6 +7086,51 @@ mod tests {
         a.engine.tick(&a.db).unwrap(); // publishes the waiting edit
         assert_eq!(outbox_len(&a.db), 0);
         assert_eq!(snapshot::upload_pause(&a.engine.own_log), None);
+    }
+
+    /// The cloud drive takes the whole log again for every page turn, so the
+    /// log is folded long before the full threshold when the snapshot is small.
+    #[test]
+    fn the_own_log_is_folded_early_while_its_snapshot_is_small() {
+        let dir = TempDir::new().unwrap();
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(shared.join("logs")).unwrap();
+        let a = device_on(&shared, &dir.path().join("a"), "dev-a");
+        let log = &a.engine.own_log;
+        log.append(import("b1"), 1_000).unwrap();
+        let fill = || {
+            let turn = |i: i64| EventBody::BookProgressSet {
+                book: "b1".into(),
+                progress: 5,
+                cfi: Some(format!("epubcfi(/6/{i}!{})", "/4".repeat(200))),
+            };
+            log.append_batch((0..600).map(turn).collect(), 2_000).unwrap();
+            fs::metadata(log.path()).unwrap().len()
+        };
+        let full = fill();
+        assert!(full > snapshot::MIN_LOG_BYTE_TARGET && full < snapshot::COMPACT_LOG_BYTE_THRESHOLD);
+
+        // No snapshot yet: the first one is not this function's to make.
+        assert!(snapshot::make_room_for_append(log, &a.db, 300, 1).unwrap());
+        assert!(!snapshot::should_compact(&shared, "dev-a"));
+        assert_eq!(fs::metadata(log.path()).unwrap().len(), full);
+
+        snapshot::compact_own_log(&shared, log, &a.db).unwrap();
+        let full = fill();
+        assert!(snapshot::should_compact(&shared, "dev-a"));
+        // One of many batches of a long queue: no fold before each.
+        assert!(snapshot::make_room_for_append(log, &a.db, 300_000, 900).unwrap());
+        assert_eq!(fs::metadata(log.path()).unwrap().len(), full);
+        // A page turn.
+        assert!(snapshot::make_room_for_append(log, &a.db, 300, 1).unwrap());
+        assert_eq!(fs::metadata(log.path()).unwrap().len(), 0);
+
+        // A big snapshot costs more to send than the log saves.
+        let snap = shared.join("logs/dev-a.snapshot.json");
+        fs::OpenOptions::new().write(true).open(&snap).unwrap().set_len(40 << 20).unwrap();
+        fill();
+        assert!(snapshot::make_room_for_append(log, &a.db, 300, 1).unwrap());
+        assert!(fs::metadata(log.path()).unwrap().len() > 0);
     }
 
     /// An own log that exists but cannot be read is not an empty log: making
