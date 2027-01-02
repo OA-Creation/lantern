@@ -481,6 +481,16 @@ layout state, private `#view`/`#container`/`#lastLayout` fields, and
 fragments with all intervening text. Separate nodes can have identical text.
 Covered by `tests/epub-search-excerpt.test.ts`.
 
+## Faster search, same hits
+
+The case-insensitive search still decides every hit with `Intl.Collator`, as
+upstream does. It only skips work whose answer is known: `graphemes()` reads
+characters that always stand alone without `Intl.Segmenter`, and
+`startFilter()` (English and Chinese books only) passes over places whose first
+character already differs from the query. The matching loop is a plain function
+rather than part of the generator, and the window moves by an index instead of
+`shift()`. Covered by `tests/epub-search-speed.test.ts`.
+
 ## Finishing a turn early
 
 `paginator.js`'s `finishTurn()` lands the page turn in flight on its target
