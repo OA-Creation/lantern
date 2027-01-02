@@ -30,6 +30,23 @@ pub(crate) mod publish;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) mod validate;
 
+/// Names the note a job leaves in its staging folder before it copies a result
+/// into the library, so the next start can tell a half-written copy of its own
+/// from another device's (`books::spawn_leftover_sweep`).
+pub(crate) const PUBLISHING_NOTE_PREFIX: &str = "publishing.";
+
+pub(crate) fn publishing_sidecar_name(asset_id: &str) -> String {
+    format!(".{asset_id}.publishing.pdf")
+}
+
+/// Best effort: without the note the copy is only not cleaned up after a kill.
+pub(crate) fn note_publishing(staged_output: &std::path::Path, asset_id: &str) {
+    let _ = std::fs::write(
+        staged_output.with_file_name(format!("{PUBLISHING_NOTE_PREFIX}{asset_id}")),
+        b"",
+    );
+}
+
 /// The production worker must remain disabled in default builds until the
 /// Phase C release gates and the Phase G sync protocol land.
 pub(crate) const PIPELINE_ENABLED: bool = cfg!(feature = "ocr-pipeline");

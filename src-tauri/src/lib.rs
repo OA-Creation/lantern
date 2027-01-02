@@ -654,6 +654,10 @@ pub fn run() {
                 commands::library_backup::spawn_watcher(app.handle().clone());
             }
 
+            // What a killed run left in the local folders. Before the jobs
+            // below, which write to the same ones.
+            commands::books::spawn_leftover_sweep(app.state::<Db>().inner().clone());
+
             // TXT, Markdown, and HTML books keep their source files in the
             // library, while their reader documents are local derived caches.
             // Resume any interrupted work after managed state is available;
