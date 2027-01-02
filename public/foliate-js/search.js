@@ -50,13 +50,17 @@ const isASCII = code => code >= 0x20 && code <= 0x7e
 const isHan = code => code >= 0x4e00 && code <= 0x9fff
 
 // LANTERN: characters that never join a neighbour from this same set into one
-// grapheme: tab, newline, ASCII, accented Latin letters, curly quotes, dashes,
-// ellipsis, Chinese characters and their punctuation. Two in a row always break
-// between them, so the first is read straight from the string and
-// `Intl.Segmenter` only sees the stretches in between.
+// grapheme: tab, newline, ASCII, accented Latin, Greek and Cyrillic letters,
+// curly quotes, dashes, ellipsis, kana, Chinese characters and their
+// punctuation. Two in a row always break between them, so the first is read
+// straight from the string and `Intl.Segmenter` only sees what lies between.
 const isLone = code => isASCII(code) || isHan(code) || code === 9 || code === 10
-    || code >= 0xc0 && code <= 0xff || code >= 0x2010 && code <= 0x2027
-    || code >= 0x3000 && code <= 0x3011 || code >= 0xff01 && code <= 0xff20
+    || code >= 0xc0 && code <= 0x24f
+    || code >= 0x370 && code <= 0x482 || code >= 0x1e00 && code <= 0x1eff
+    || code >= 0x2010 && code <= 0x2027
+    || code >= 0x3000 && code <= 0x3011
+    || code >= 0x3041 && code <= 0x3096 || code >= 0x30a1 && code <= 0x30fc
+    || code >= 0xff01 && code <= 0xff20
 
 const graphemes = (str, segmenter) => {
     const { length } = str
