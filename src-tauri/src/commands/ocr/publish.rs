@@ -43,10 +43,11 @@ pub(crate) fn publish_verified_output(
         .parent()
         .ok_or_else(|| publish_error("OCR_PUBLISH_PATH_INVALID"))?;
     fs::create_dir_all(parent)?;
-    let sidecar = parent.join(format!(".{asset_id}.publishing.pdf"));
+    let sidecar = parent.join(super::publishing_sidecar_name(&asset_id));
     if sidecar.exists() || final_path.exists() {
         return Err(publish_error("OCR_PUBLISH_DESTINATION_EXISTS"));
     }
+    super::note_publishing(&row.verified.path, &asset_id);
     fs::copy(&row.verified.path, &sidecar)?;
     if fs::metadata(&sidecar)?.len() != row.verified.byte_size as u64 {
         let _ = fs::remove_file(&sidecar);

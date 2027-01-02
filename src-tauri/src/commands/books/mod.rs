@@ -35,6 +35,8 @@ pub(crate) use convert_prepare::edition_path;
 mod format;
 mod import;
 pub(crate) use import::SameFileImport;
+mod leftovers;
+pub use leftovers::spawn_leftover_sweep;
 mod mobi_meta;
 mod mutate;
 mod pdf;

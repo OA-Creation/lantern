@@ -77,3 +77,12 @@ pub fn foreground_change(event: &tauri::WindowEvent) -> Option<bool> {
     let _ = event;
     None
 }
+
+/// A link at `link` to the folder `target`.
+#[cfg(test)]
+pub fn link_dir_for_tests(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    return std::os::windows::fs::symlink_dir(target, link);
+}
