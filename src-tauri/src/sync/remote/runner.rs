@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::store::{RemoteError, RemoteResult, RemoteStore};
-use super::transfer::{PassReport, RelayRole, Transfer};
+use super::transfer::{PassReport, PeerVersions, RelayRole, Transfer};
 
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -130,7 +130,8 @@ enum Command {
     TakeOverOwnFiles,
     QueueRemoteDelete(Vec<String>, oneshot::Sender<RemoteResult<()>>),
     ConfirmDeletions,
-    RemovePeer(uuid::Uuid, bool, oneshot::Sender<RemoteResult<()>>),
+    FetchPeer(uuid::Uuid, bool, oneshot::Sender<RemoteResult<PeerVersions>>),
+    DeletePeer(PeerVersions, oneshot::Sender<RemoteResult<()>>),
     RetryFailed,
     ForgetRemoved(Vec<String>),
     Fetch(String, oneshot::Sender<RemoteResult<bool>>),
@@ -186,10 +187,23 @@ impl RemoteSyncClient {
             .map_err(|_| RemoteError::Config("sync stopped".into()))?
     }
 
-    pub async fn remove_peer_remote(&self, device: uuid::Uuid, delete_unreadable: bool) -> RemoteResult<()> {
+    /// "Remove device", first half (see [`Transfer::fetch_peer`]). Runs
+    /// between passes.
+    pub async fn fetch_peer(&self, device: uuid::Uuid, delete_unreadable: bool) -> RemoteResult<PeerVersions> {
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Command::RemovePeer(device, delete_unreadable, reply))
+            .send(Command::FetchPeer(device, delete_unreadable, reply))
+            .map_err(|_| RemoteError::Config("sync stopped".into()))?;
+        answer
+            .await
+            .map_err(|_| RemoteError::Config("sync stopped".into()))?
+    }
+
+    /// "Remove device", second half (see [`Transfer::delete_peer_remote`]).
+    pub async fn delete_peer_remote(&self, read: PeerVersions) -> RemoteResult<()> {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Command::DeletePeer(read, reply))
             .map_err(|_| RemoteError::Config("sync stopped".into()))?;
         answer
             .await
@@ -256,18 +270,6 @@ impl RemoteSyncHandle {
     /// The user confirmed the held-back remote deletions.
     pub fn confirm_deletions(&self) {
         let _ = self.tx.send(Command::ConfirmDeletions);
-    }
-
-    /// "Remove device": delete that device's files from the drive (see
-    /// [`Transfer::remove_peer_remote`]). Runs between passes.
-    pub async fn remove_peer_remote(&self, device: uuid::Uuid, delete_unreadable: bool) -> RemoteResult<()> {
-        let (reply, answer) = oneshot::channel();
-        self.tx
-            .send(Command::RemovePeer(device, delete_unreadable, reply))
-            .map_err(|_| RemoteError::Config("sync stopped".into()))?;
-        answer
-            .await
-            .map_err(|_| RemoteError::Config("sync stopped".into()))?
     }
 
     /// The listed local copies were removed (see
@@ -404,8 +406,11 @@ async fn run<S: RemoteStore>(
                         update(&mut |s| s.held_deletions.clear());
                         due = Some(now);
                     }
-                    Some(Command::RemovePeer(device, delete_unreadable, reply)) => {
-                        let _ = reply.send(transfer.remove_peer_remote(&device, delete_unreadable).await);
+                    Some(Command::FetchPeer(device, delete_unreadable, reply)) => {
+                        let _ = reply.send(transfer.fetch_peer(&device, delete_unreadable).await);
+                    }
+                    Some(Command::DeletePeer(read, reply)) => {
+                        let _ = reply.send(transfer.delete_peer_remote(read).await);
                     }
                     Some(Command::ForgetRemoved(rels)) => {
                         for rel in rels {

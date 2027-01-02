@@ -44,6 +44,7 @@ use crate::sync::remote::store::{Expect, RemoteError, RemoteStore};
 use crate::sync::remote::transfer::{PassReport, RelayConfig, Transfer, TransferConfig};
 use crate::sync::remote::waiting;
 use crate::sync::remote::webdav::{WebDavConfig, WebDavStore};
+use crate::sync::replay::ReplayEngine;
 use crate::sync::transfer;
 use crate::sync::writer::SyncWriter;
 use crate::LocalDir;
@@ -1297,33 +1298,50 @@ pub fn remote_sync_retry_failed(state: State<'_, RemoteSyncState>) -> AppResult<
     Ok(())
 }
 
-/// "Remove device" on a cloud-drive device: read that device's files, delete
-/// them from the drive, run a tick so its events are in the library, then
-/// remove the local copies (wiring convention: remove_peer_remote → tick →
-/// delete_peer). `delete_unreadable`: the user confirmed removing a device
-/// whose data is over the read cap, so it can never reach this library.
+/// "Remove device" on a cloud-drive device ([`read_then_remove`]).
+/// `delete_unreadable`: the user confirmed removing a device after being told
+/// its data cannot reach this library.
 pub async fn remove_peer(app: &AppHandle, device_uuid: &str, delete_unreadable: bool) -> AppResult<()> {
-    let target = Uuid::parse_str(device_uuid).map_err(|_| AppError::Other("REMOTE_BAD_DEVICE".into()))?;
-    let handle = app
-        .state::<RemoteSyncState>()
-        .handle
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(RemoteSyncHandle::clone_sender)
-        .ok_or_else(|| AppError::Other("REMOTE_NOT_RUNNING".into()))?;
-    handle.remove_peer_remote(target, delete_unreadable).await.map_err(|e| error_code(&e))?;
-    if let Some(engine) = app.state::<SyncState>().engine_snapshot()? {
-        let db = app.state::<Db>().inner().clone();
-        tauri::async_runtime::spawn_blocking(move || engine.tick(&db))
-            .await
-            .map_err(|e| AppError::Other(e.to_string()))??;
-    }
-    let local_dir = app.state::<LocalDir>().0.clone();
+    let not_running = || AppError::Other("REMOTE_NOT_RUNNING".into());
+    let client = app.state::<RemoteSyncState>().client().ok_or_else(not_running)?;
+    let engine = app.state::<SyncState>().engine_snapshot()?.ok_or_else(not_running)?;
+    let db = app.state::<Db>().inner().clone();
+    let data_dir = migration::webdav_data_dir(&app.state::<LocalDir>().0);
     let own = app.state::<DeviceIdentity>().device_uuid.clone();
-    crate::sync::peers::delete_peer(&migration::webdav_data_dir(&local_dir), device_uuid, &own)
+    read_then_remove(&client, engine, db, &data_dir, device_uuid, &own, delete_unreadable).await
 }
 
+/// Bring the device's files down, run a tick, and only once the library has
+/// read all of them delete them: from the drive if still the versions that
+/// were read, then here. Stopped at any point before that (not read, offline,
+/// the app closed), both copies are still there; stopped later, asking again
+/// finishes the removal.
+pub(crate) async fn read_then_remove(
+    client: &runner::RemoteSyncClient,
+    engine: Arc<ReplayEngine>,
+    db: Db,
+    data_dir: &Path,
+    device_uuid: &str,
+    own: &str,
+    delete_unreadable: bool,
+) -> AppResult<()> {
+    let target = Uuid::parse_str(device_uuid).map_err(|_| AppError::Other("REMOTE_BAD_DEVICE".into()))?;
+    let versions = client.fetch_peer(target, delete_unreadable).await.map_err(|e| error_code(&e))?;
+    // The drive's files carry the id in its canonical case, a local one may not.
+    let names = [target.to_string(), device_uuid.to_string()];
+    let read = tauri::async_runtime::spawn_blocking(move || -> AppResult<bool> {
+        engine.tick(&db)?;
+        Ok(engine.peer_fully_read(&db, &names[0])? && engine.peer_fully_read(&db, &names[1])?)
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))??;
+    if !read && !delete_unreadable {
+        log::warn!("remote sync: device {target} not removed: its changes are not all in the library");
+        return Err(error_code(&RemoteError::PeerNotRead(target.to_string())));
+    }
+    client.delete_peer_remote(versions).await.map_err(|e| error_code(&e))?;
+    crate::sync::peers::delete_peer(data_dir, device_uuid, own)
+}
 
 #[cfg(test)]
 pub(crate) fn watched_delivery(
