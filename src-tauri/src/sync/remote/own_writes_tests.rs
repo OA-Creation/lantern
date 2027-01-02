@@ -5,8 +5,9 @@ use std::fs;
 
 use ulid::Ulid;
 
+use super::relay::{write_heartbeat, RelayCandidate};
 use super::testing::DavServer;
-use super::tests::{remote, store, Device, A};
+use super::tests::{remote, store, Device, A, B};
 use super::transfer::{PassReport, Transfer};
 
 fn ulid(n: u64) -> Ulid {
@@ -282,4 +283,46 @@ async fn a_take_over_waits_for_a_file_that_failed() {
     restart(&mut a, &server);
     a.transfer.retry_failed().unwrap();
     keeps_syncing(&mut a, &server).await;
+}
+
+/// A channel switch onto a drive without a log of this device, while the own
+/// log is empty: there is nothing to replace, so that is over at once.
+#[tokio::test]
+async fn a_take_over_with_no_log_on_either_side_is_over() {
+    let server = DavServer::start().await;
+    let mut a = Device::new(&server, A, true);
+    a.write(&snapshot_rel(), &snapshot(5, "switched"));
+    a.write(&a.log_rel(), b"");
+    a.transfer.take_over_on_first_pass();
+    pass(&mut a).await;
+
+    let theirs = log(&[9]);
+    server.put_file(&remote(&a.log_rel()), &theirs);
+    a.write(&a.log_rel(), &log(&[10]));
+    restart(&mut a, &server);
+    assert!(pass(&mut a).await.own_conflict.is_some());
+    assert_eq!(server.file(&remote(&a.log_rel())).unwrap(), theirs, "not overwritten");
+}
+
+/// The same on a device that stands by while another relays: one pass for its
+/// own files, then it leaves the drive alone.
+#[tokio::test]
+async fn a_standby_device_with_an_empty_log_goes_quiet_after_one_pass() {
+    let server = DavServer::start().await;
+    let mut a = Device::relay(&server, A, "ios");
+    let other = RelayCandidate {
+        device_uuid: B.into(),
+        name: "Mac".into(),
+        platform: "macos".into(),
+        last_seen: crate::time::now_ms(),
+        active: true,
+    };
+    write_heartbeat(&a.data, &other).unwrap();
+    a.write(&snapshot_rel(), &snapshot(5, "switched"));
+    a.write(&a.log_rel(), b"");
+    a.transfer.take_over_on_first_pass();
+    assert_eq!(pass(&mut a).await.uploaded, vec![snapshot_rel()]);
+    server.clear_requests();
+    pass(&mut a).await;
+    assert!(server.requests().is_empty(), "{:?}", server.requests());
 }

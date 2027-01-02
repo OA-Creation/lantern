@@ -25,7 +25,7 @@ use crate::sync::log::{EventLog, MAX_LOG_FILE_BYTES};
 use crate::sync::replay::ReplayEngine;
 
 pub(super) const A: &str = "aaaaaaaa-0000-4000-8000-00000000000a";
-const B: &str = "bbbbbbbb-0000-4000-8000-00000000000b";
+pub(super) const B: &str = "bbbbbbbb-0000-4000-8000-00000000000b";
 
 fn config(server: &DavServer) -> WebDavConfig {
     let mut config = WebDavConfig::new(&server.url(), USER, PASSWORD);
@@ -69,7 +69,7 @@ impl Device {
 
     /// An Apple device with both switches on: its folder stands for the
     /// iCloud folder.
-    fn relay(server: &DavServer, uuid: &str, platform: &str) -> Device {
+    pub(super) fn relay(server: &DavServer, uuid: &str, platform: &str) -> Device {
         let relay = RelayConfig { name: format!("relay {platform}"), platform: platform.to_string() };
         Device::build(config(server), uuid, true, None, Some(relay))
     }

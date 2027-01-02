@@ -1657,14 +1657,19 @@ impl<S: RemoteStore> Transfer<S> {
                     // is an event to send: the snapshot sent before it holds
                     // all of it. Recorded, or the next pass would compare the
                     // two and take the drive's for another install's.
+                    // Either way a take-over of the log is over: with none on
+                    // the drive there was nothing to replace.
+                    let mut changed = self.state.state.take_over.remove(rel);
                     if let (Owner::Me, Expect::Fingerprint(remote)) = (&item.class.owner, expect) {
                         let local = LocalStamp { size: 0, mtime_ns: stamp.mtime_ns };
                         let empty = Synced { remote, local, sent_sha256: Some(sha256_hex(&[])) };
                         if self.state.state.synced.get(rel) != Some(&empty) {
-                            self.state.state.take_over.remove(rel);
                             self.state.state.synced.insert(rel.to_string(), empty);
-                            self.state.save()?;
+                            changed = true;
                         }
+                    }
+                    if changed {
+                        self.state.save()?;
                     }
                     return Ok(());
                 }
