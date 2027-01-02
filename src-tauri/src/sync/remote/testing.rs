@@ -70,6 +70,9 @@ struct Faults {
     reject_next_pages: Option<u16>,
     /// The next page is always the same one.
     endless_pages: bool,
+    /// Questions about one file (`Depth: 0`) are answered with 429 once this
+    /// many were answered.
+    throttle_stats_after: Option<usize>,
     /// Files listings leave out although they are there.
     unlisted: BTreeSet<String>,
 }
@@ -191,6 +194,11 @@ impl DavServer {
     /// Listings in pages never come to an end.
     pub fn endless_pages(&self) {
         self.shared.faults.lock().unwrap().endless_pages = true;
+    }
+
+    /// After `n` more questions about one file, each gets 429.
+    pub fn throttle_stats_after(&self, n: Option<usize>) {
+        self.shared.faults.lock().unwrap().throttle_stats_after = n;
     }
 
     /// Listings leave `path` out, though it can be read.
@@ -491,6 +499,16 @@ async fn serve(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()
                 return respond(&mut stream, status, &[], b"").await;
             }
             let depth = request.headers.get("depth").cloned().unwrap_or_else(|| "1".into());
+            let busy = depth == "0" && {
+                let mut faults = shared.faults.lock().unwrap();
+                let busy = faults.throttle_stats_after == Some(0);
+                faults.throttle_stats_after = faults.throttle_stats_after.map(|n| n.saturating_sub(1));
+                busy
+            };
+            if busy {
+                shared.record("PROPFIND", &request.path, None, false, 429);
+                return respond(&mut stream, 429, &[], b"").await;
+            }
             let start: usize = target.split_once("?mk=").and_then(|(_, mk)| mk.parse().ok()).unwrap_or(0);
             let refused = shared.faults.lock().unwrap().reject_next_pages.filter(|_| start > 0);
             if let Some(status) = refused {

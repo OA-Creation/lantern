@@ -2683,3 +2683,53 @@ async fn a_file_missing_from_the_listing_is_asked_for_before_it_counts_as_remove
     let report = a.transfer.run_pass().await.unwrap();
     assert_eq!(report.removed_on_drive, ["books/gone_22222222.epub"]);
 }
+
+/// Many books removed on another device, and a drive that asks to slow down
+/// while they are checked: the pass still does its work and ends, and later
+/// passes get through the rest, asking for each file once.
+#[tokio::test]
+async fn many_removed_files_are_checked_over_several_passes() {
+    let server = DavServer::start().await;
+    let mut a = Device::new(&server, A, true);
+    a.write(&a.log_rel(), b"1\n");
+    let books: Vec<String> = (0..50).map(|i| format!("books/b{i:02}_11111111.epub")).collect();
+    for rel in &books {
+        a.write(rel, b"book");
+    }
+    a.transfer.run_pass().await.unwrap();
+    for rel in &books {
+        server.remove(&remote(rel));
+    }
+    a.write(&a.log_rel(), b"1\n2\n");
+    a.transfer.list_everything_next_pass();
+    server.clear_requests();
+
+    // The upload of the log asks about the log itself: let those through.
+    server.throttle_stats_after(Some(8));
+    let first = a.transfer.run_pass().await.unwrap();
+    server.throttle_stats_after(None);
+    assert_eq!(server.file(&remote(&a.log_rel())).unwrap(), b"1\n2\n");
+    assert!(first.removed_on_drive.len() < 8, "{first:?}");
+    // For the reset dialog every one of them is missing already.
+    let state = super::state::StateFile::load(&a.transfer.config().state_path, &a.transfer.config().account);
+    assert_eq!(state.state.missing_on_drive.len(), 50);
+
+    let mut reported = first.removed_on_drive.len();
+    for _ in 0..3 {
+        let report = a.transfer.run_pass().await.unwrap();
+        assert!(report.removed_on_drive.len() <= reported + 20, "{report:?}");
+        reported = report.removed_on_drive.len();
+    }
+    assert_eq!(reported, 50);
+    a.transfer.list_everything_next_pass();
+    assert_eq!(a.transfer.run_pass().await.unwrap().removed_on_drive, books);
+    for rel in &books {
+        let answered = server.requests().iter().filter(|r| r.path == remote(rel) && r.status == 404).count();
+        assert_eq!(answered, 1, "{rel}");
+    }
+
+    // One that comes back is no longer taken for gone.
+    server.put_file(&remote(&books[0]), b"book");
+    a.transfer.list_everything_next_pass();
+    assert_eq!(a.transfer.run_pass().await.unwrap().removed_on_drive, books[1..]);
+}

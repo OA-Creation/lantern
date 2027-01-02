@@ -99,6 +99,8 @@ pub const DELETE_SHARE_MIN_FILES: usize = 20;
 /// The own manifest changes on every engine tick (`last_seen`); it goes up at
 /// most this often.
 pub const MANIFEST_MIN_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Files missing from the drive's listing that one pass asks for by name.
+const REMOVED_CHECKS_PER_PASS: usize = 20;
 /// Backoff for a file that failed on its own: first wait, doubled per
 /// failure, capped.
 pub const FILE_RETRY_FIRST: Duration = Duration::from_secs(60);
@@ -382,6 +384,10 @@ pub struct Transfer<S: RemoteStore> {
     /// Kept here so that the content folders need not be listed again for
     /// them (the library may still use a file when it is first reported).
     removed_here_pending: BTreeSet<String>,
+    /// Files the drive was asked for by name and does not have, for as long as
+    /// its listing lacks them: not asked again ([`Self::confirm_removed`]).
+    confirmed_gone: BTreeSet<String>,
+    last_removed_check: String,
     /// Relay mode: the device named in each imported export's header
     /// ([`Self::importer_of`]), by the version of the file it was read from.
     importers: BTreeMap<String, (String, Option<Uuid>)>,
@@ -421,6 +427,8 @@ impl<S: RemoteStore> Transfer<S> {
             heartbeat_at: None,
             election: relay::Election::default(),
             removed_here_pending: BTreeSet::new(),
+            confirmed_gone: BTreeSet::new(),
+            last_removed_check: String::new(),
             importers: BTreeMap::new(),
         }
     }
@@ -1019,24 +1027,15 @@ impl<S: RemoteStore> Transfer<S> {
             }
         }
 
-        // The caller deletes local copies over this: ask for each by name
-        // first, in case the drive left it out of the listing.
-        let mut gone = Vec::new();
-        for rel in std::mem::take(&mut report.removed_on_drive) {
-            match self.store.stat(&rel).await {
-                Ok(None) => gone.push(rel),
-                Ok(Some(_)) => log::warn!("[sync/remote] {rel} is on the drive but was not listed"),
-                Err(error) if error.stops_the_pass() => return Err(error),
-                Err(error) => log::warn!("[sync/remote] could not check {rel} ({}), left alone", error.code()),
-            }
-        }
-        report.removed_on_drive = gone;
+        // Not reported before the drive was asked for each by name
+        // ([`Self::confirm_removed`]).
+        let unlisted = std::mem::take(&mut report.removed_on_drive);
 
         // Saved before anything runs, in case the app is closed meanwhile.
         let in_doubt = self.state.state.in_doubt
             || plan.iter().any(|item| self.reads_as_sent(&item.rel, &item.class, item.local));
         let missing = if list_content {
-            report.removed_on_drive.iter().cloned().collect()
+            unlisted.iter().cloned().collect()
         } else {
             self.state.state.missing_on_drive.clone()
         };
@@ -1159,7 +1158,43 @@ impl<S: RemoteStore> Transfer<S> {
         }
         self.full_listing_due = false;
         self.take_over_pending = false;
+        if list_content {
+            report.removed_on_drive = self.confirm_removed(unlisted).await;
+        }
         Ok(report)
+    }
+
+    /// Which of `unlisted` (in step once, now not in the drive's listing) are
+    /// really gone: the caller deletes local copies over this, and a drive may
+    /// leave a file out of a listing. Asks for at most
+    /// [`REMOVED_CHECKS_PER_PASS`] by name and stops at the first error; the
+    /// next pass goes on with the rest.
+    async fn confirm_removed(&mut self, unlisted: Vec<String>) -> Vec<String> {
+        self.confirmed_gone.retain(|rel| unlisted.contains(rel));
+        let mut to_ask: Vec<&String> = unlisted.iter().filter(|rel| !self.confirmed_gone.contains(*rel)).collect();
+        // On from where the last pass stopped, so that a file that cannot be
+        // checked does not hold up the others.
+        let after = to_ask.iter().position(|rel| **rel > self.last_removed_check).unwrap_or(0);
+        to_ask.rotate_left(after);
+        let mut left = to_ask.len();
+        for rel in to_ask.into_iter().take(REMOVED_CHECKS_PER_PASS) {
+            self.last_removed_check = rel.clone();
+            match self.store.stat(rel).await {
+                Ok(None) => {
+                    self.confirmed_gone.insert(rel.clone());
+                }
+                Ok(Some(_)) => log::warn!("[sync/remote] {rel} is on the drive but was not listed"),
+                Err(error) => {
+                    log::warn!("[sync/remote] could not check whether {rel} is gone ({})", error.code());
+                    break;
+                }
+            }
+            left -= 1;
+        }
+        if left > 0 {
+            self.content_follow_up = self.content_follow_up.max(1);
+        }
+        unlisted.into_iter().filter(|rel| self.confirmed_gone.contains(rel)).collect()
     }
 
     /// The decision for one of this device's own files.
