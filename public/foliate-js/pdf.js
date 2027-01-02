@@ -272,7 +272,8 @@ const renderPage = async (page, getImageBlob, pdfjsLib) => {
     const onZoom = ({ doc, scale }) => new Promise(resolve => {
         clearTimeout(zoomTimeout)
         zoomTimeout = setTimeout(async () => {
-            await render(page, doc, scale, pdfjsLib)
+            // The page may have been unloaded while this was waiting.
+            if (doc.defaultView) await render(page, doc, scale, pdfjsLib)
             resolve()
         }, 200)
     })

@@ -833,13 +833,19 @@ export function useReaderInteractions({
       window.addEventListener("pointerup", handleHostPointerUp);
       window.addEventListener("pointercancel", handleHostPointerCancel);
       window.addEventListener("blur", handleHostBlur);
-      contentWindow?.addEventListener("unload", () => {
+      // Both events: newer Chromium no longer fires `unload` by default, and
+      // then these three listeners keep every closed page's document in memory.
+      const releaseHost = () => {
+        contentWindow.removeEventListener("pagehide", releaseHost);
+        contentWindow.removeEventListener("unload", releaseHost);
         mobileTap.reset();
         cancelPendingMediaMenuTap();
         window.removeEventListener("pointerup", handleHostPointerUp);
         window.removeEventListener("pointercancel", handleHostPointerCancel);
         window.removeEventListener("blur", handleHostBlur);
-      }, { once: true });
+      };
+      contentWindow.addEventListener("pagehide", releaseHost);
+      contentWindow.addEventListener("unload", releaseHost);
     }
     doc.addEventListener("contextmenu", (event: MouseEvent) => {
       cancelPendingWordClick();

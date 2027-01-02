@@ -540,3 +540,14 @@ other places on the screen.
 counts as a hit on a mark. Lantern answers no for a mark that opens nothing (a
 note, a word on the watchlist, the sentence being read aloud, the flash after a jump), so the tap reaches
 the highlight or the word under it. Tested in `tests/mark-tap-through.test.ts`.
+
+## PDF continuous scroll: unloading passed pages
+
+`pdf-scroll.js` mounts a page within 2 viewport heights and unmounts it beyond
+3. Each line has its own `IntersectionObserver`, because an observer reports a
+row only when it crosses that observer's own margin. The one page holding the
+current text selection stays until the selection is cleared. Anything that
+listens on the host window for a page must let go on the iframe's `pagehide`,
+not only on `unload`, which newer Chromium no longer fires by default; otherwise
+the unmounted page's document stays in memory. Tested in
+`tests/pdf-scroll-unload.test.ts` and `tests/pdf-scroll-release.test.ts`.

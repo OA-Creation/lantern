@@ -8,7 +8,7 @@
 //
 // Layout is organized around **rows**. A row holds 1 page (single-page
 // layout) or 2 pages side-by-side (two-page layout, `spread="auto"`).
-// Rows are virtualized via IntersectionObserver: a lightweight placeholder
+// Rows are virtualized via two IntersectionObservers: a lightweight placeholder
 // div holds its natural size (from `book.getPageSize(i)`) until it enters
 // a render buffer around the viewport, at which point iframes are mounted.
 // When a row leaves a wider tear-down buffer, iframes are unmounted and
@@ -23,7 +23,10 @@ export class PDFScroll extends HTMLElement {
     #container
     #rows = []
     #pageSizes = []
-    #observer
+    #mountObserver
+    #unloadObserver
+    #leaving = new Set()  // rows past the unload line that still hold a page
+    #selectedSlot = null  // the page where text was last selected
     #zoom = 1             // number | 'fit-width' | 'fit-page'
     #spread = 'none'      // 'none' | 'auto'
     #scrollRaf = 0
@@ -144,7 +147,7 @@ export class PDFScroll extends HTMLElement {
         // Capture the currently-visible page so we can restore scroll after rebuild.
         const wasIndex = this.#reportedIndex >= 0 ? this.#reportedIndex : 0
 
-        this.#observer?.disconnect()
+        this.#disconnectObservers()
         for (const row of this.#rows) {
             for (const slot of row.slots) this.#unmountSlot(slot)
         }
@@ -186,6 +189,7 @@ export class PDFScroll extends HTMLElement {
                 iframe: null,
                 loaded: false,
                 loading: false,
+                wanted: false,
                 overlayer: null,
                 srcRef: null,
                 naturalWidth: size.width,
@@ -200,40 +204,60 @@ export class PDFScroll extends HTMLElement {
         return { element, slots }
     }
 
+    // Each line needs its own observer: an observer only reports a row when it
+    // crosses that observer's margin, so the mount line never hears about a row
+    // that scrolls on from 2 to 3 viewports away.
     #setupObserver() {
-        this.#observer?.disconnect()
-        const rootMargin = `${RENDER_BUFFER_VIEWPORTS * 100}% 0px`
-        this.#observer = new IntersectionObserver((entries) => {
-            for (const entry of entries) {
-                const rowIndex = parseInt(entry.target.dataset.rowIndex, 10)
-                const row = this.#rows[rowIndex]
-                if (!row) continue
-                if (entry.isIntersecting) {
-                    for (const slot of row.slots) this.#mountSlot(slot)
-                } else {
-                    // Out of render buffer — check distance; if beyond unload
-                    // buffer, tear down.
-                    const rect = entry.boundingClientRect
-                    const rootHeight = this.clientHeight
-                    const distance = rect.bottom < 0
-                        ? -rect.bottom
-                        : rect.top > rootHeight
-                            ? rect.top - rootHeight
-                            : 0
-                    if (distance > UNLOAD_BUFFER_VIEWPORTS * rootHeight) {
-                        for (const slot of row.slots) this.#unmountSlot(slot)
-                    }
+        this.#disconnectObservers()
+        const observe = (viewports, onCross) => {
+            const observer = new IntersectionObserver(entries => {
+                // A busy main thread can deliver several crossings of one row
+                // at once; only where it ended up counts.
+                const latest = new Map(entries.map(e => [e.target, e.isIntersecting]))
+                for (const [element, inside] of latest) {
+                    const row = this.#rows[parseInt(element.dataset.rowIndex, 10)]
+                    if (row) onCross(row, inside)
                 }
-            }
-        }, {
-            root: this,
-            rootMargin,
-            threshold: 0,
+            }, { root: this, rootMargin: `${viewports * 100}% 0px`, threshold: 0 })
+            for (const row of this.#rows) observer.observe(row.element)
+            return observer
+        }
+        this.#mountObserver = observe(RENDER_BUFFER_VIEWPORTS, (row, inside) => {
+            if (inside) for (const slot of row.slots) this.#mountSlot(slot)
         })
-        for (const row of this.#rows) this.#observer.observe(row.element)
+        this.#unloadObserver = observe(UNLOAD_BUFFER_VIEWPORTS, (row, inside) => {
+            if (inside) this.#leaving.delete(row)
+            else this.#leaving.add(row)
+            this.#unloadLeaving()
+        })
+    }
+
+    #disconnectObservers() {
+        this.#mountObserver?.disconnect()
+        this.#unloadObserver?.disconnect()
+        this.#mountObserver = this.#unloadObserver = null
+        this.#leaving.clear()
+        this.#selectedSlot = null
+    }
+
+    // The one page holding the reader's current selection stays until the
+    // selection is gone, so scrolling away does not silently drop it.
+    #unloadLeaving() {
+        for (const row of this.#leaving) {
+            if (row.slots.some(slot => this.#holdsSelection(slot))) continue
+            for (const slot of row.slots) this.#unmountSlot(slot)
+            this.#leaving.delete(row)
+        }
+    }
+
+    #holdsSelection(slot) {
+        if (slot !== this.#selectedSlot) return false
+        const selection = slot.iframe?.contentDocument?.getSelection()
+        return Boolean(selection && !selection.isCollapsed)
     }
 
     async #mountSlot(slot) {
+        slot.wanted = true
         if (slot.iframe || slot.loading) return
         slot.loading = true
         const section = this.book.sections[slot.index]
@@ -246,8 +270,13 @@ export class PDFScroll extends HTMLElement {
             return
         }
         if (!src) { slot.loading = false; return }
-        // We might have been unmounted while awaiting load()
-        if (!slot.element.isConnected) { slot.loading = false; return }
+        // The row may have left again while load() was pending. Hand the page
+        // back, unless the rows were rebuilt: then a new slot owns this index.
+        if (!slot.wanted || !slot.element.isConnected) {
+            slot.loading = false
+            if (this.#rowForIndex(slot.index)?.slots.includes(slot)) section.unload?.()
+            return
+        }
 
         slot.srcRef = src
 
@@ -263,6 +292,9 @@ export class PDFScroll extends HTMLElement {
             slot.loading = false
             const doc = iframe.contentDocument
             if (!doc) return
+            doc.addEventListener('selectionchange', () => {
+                if (doc.getSelection()?.isCollapsed === false) this.#selectedSlot = slot
+            })
             // Fire `load` so `foliate-view` / `Reader.tsx` attach per-page
             // selection, context-menu, and keyboard listeners (identical
             // contract as `fixed-layout.js`).
@@ -274,14 +306,14 @@ export class PDFScroll extends HTMLElement {
             if (src && typeof src === 'object' && typeof src.onZoom === 'function') {
                 const p = src.onZoom({ doc, scale })
                 if (p && typeof p.then === 'function') {
-                    p.then(() => this.#setupOverlayer(slot))
+                    p.then(() => this.#setupOverlayer(slot, doc))
                 } else {
                     // Best-effort: dispatch after a short delay to let the
                     // debounced render complete.
-                    setTimeout(() => this.#setupOverlayer(slot), 250)
+                    setTimeout(() => this.#setupOverlayer(slot, doc), 250)
                 }
             } else {
-                this.#setupOverlayer(slot)
+                this.#setupOverlayer(slot, doc)
             }
         }, { once: true })
 
@@ -289,13 +321,16 @@ export class PDFScroll extends HTMLElement {
     }
 
     #unmountSlot(slot) {
+        slot.wanted = false
         const wasMounted = Boolean(slot.iframe)
         if (slot.iframe) {
             slot.iframe.remove()
             slot.iframe = null
+            // Without an iframe, `load()` may still be pending: it clears
+            // `loading` itself, so a quick return can't start a second one.
+            slot.loading = false
         }
         slot.loaded = false
-        slot.loading = false
         if (slot.overlayer?.element) slot.overlayer.element.remove()
         slot.overlayer = null
         slot.srcRef = null
@@ -308,10 +343,10 @@ export class PDFScroll extends HTMLElement {
         if (wasMounted) this.book?.sections?.[slot.index]?.unload?.()
     }
 
-    #setupOverlayer(slot) {
-        // If the slot was torn down while we were rendering, bail.
-        if (!slot.iframe || !slot.iframe.contentDocument) return
-        const doc = slot.iframe.contentDocument
+    #setupOverlayer(slot, doc) {
+        // If the slot was torn down (and maybe mounted again) while we were
+        // rendering, bail: the new document announces its own overlayer.
+        if (!doc || slot.iframe?.contentDocument !== doc) return
         this.dispatchEvent(new CustomEvent('create-overlayer', {
             detail: {
                 doc,
@@ -415,7 +450,7 @@ export class PDFScroll extends HTMLElement {
                 if (src && typeof src === 'object' && typeof src.onZoom === 'function' && doc) {
                     const p = src.onZoom({ doc, scale })
                     if (p && typeof p.then === 'function') {
-                        p.then(() => this.#setupOverlayer(slot))
+                        p.then(() => this.#setupOverlayer(slot, doc))
                     }
                 }
             }
@@ -433,7 +468,10 @@ export class PDFScroll extends HTMLElement {
 
     #onScroll() {
         cancelAnimationFrame(this.#scrollRaf)
-        this.#scrollRaf = requestAnimationFrame(() => this.#reportLocation('scroll'))
+        this.#scrollRaf = requestAnimationFrame(() => {
+            this.#unloadLeaving()
+            this.#reportLocation('scroll')
+        })
     }
 
     #reportLocation(reason, explicitIndex = null) {
@@ -536,8 +574,7 @@ export class PDFScroll extends HTMLElement {
     }
 
     destroy() {
-        this.#observer?.disconnect()
-        this.#observer = null
+        this.#disconnectObservers()
         this.#resizeObserver?.disconnect()
         this.#resizeObserver = null
         for (const row of this.#rows) {
